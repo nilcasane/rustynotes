@@ -1,0 +1,709 @@
+use super::*;
+use crate::{
+    config::color,
+    markdown::{self, Kind},
+};
+use std::ops::Range;
+
+#[derive(Clone, Copy)]
+struct Palette {
+    bg: Hsla,
+    rail: Hsla,
+    panel: Hsla,
+    text: Hsla,
+    muted: Hsla,
+    accent: Hsla,
+    hover: Hsla,
+    selected: Hsla,
+    danger: Hsla,
+}
+
+impl Palette {
+    fn new(app: &Notes, w: &Window) -> Self {
+        let dark = match app.theme {
+            Theme::Light => false,
+            Theme::Black | Theme::Dark => true,
+            _ => matches!(
+                w.appearance(),
+                WindowAppearance::Dark | WindowAppearance::VibrantDark
+            ),
+        };
+        let colors = app.look.colors.get(if dark { "dark" } else { "light" });
+        let get = |key: &str, default: u32| -> Hsla {
+            rgb(colors
+                .and_then(|t| t.get(key))
+                .and_then(color)
+                .unwrap_or(default))
+            .into()
+        };
+        let base = if app.theme == Theme::Black {
+            0x000000
+        } else if dark {
+            0x202126
+        } else {
+            0xfcfbf8
+        };
+        let bg = get("window_bg", base);
+        let text = get("text", if dark { 0xf2f1ef } else { 0x26272b });
+        let accent = get(
+            "accent",
+            app.look
+                .accent
+                .unwrap_or(if dark { 0xffc96b } else { 0xa85a09 }),
+        );
+        Self {
+            bg: if app.settings.mica && app.look.backdrop != "solid" {
+                bg.opacity(if dark { 0.88 } else { 0.95 })
+            } else {
+                bg
+            },
+            rail: get("sidebar_bg", if dark { 0x17181c } else { 0xf2f1ee }).opacity(0.86),
+            panel: get("card_bg", if dark { 0x2d2e33 } else { 0xffffff }),
+            text,
+            muted: get("text_secondary", if dark { 0xaaaab3 } else { 0x6a6b71 }),
+            accent,
+            hover: text.opacity(0.075),
+            selected: accent.opacity(if dark { 0.16 } else { 0.12 }),
+            danger: get("danger", if dark { 0xff9990 } else { 0xb8312a }),
+        }
+    }
+}
+
+fn icon(name: &str) -> Svg {
+    let path = match name {
+        "sidebar" => "M5 4H19Q21 4 21 6V18Q21 20 19 20H5Q3 20 3 18V6Q3 4 5 4ZM9 4V20",
+        "new" => {
+            "M12 5H5Q3 5 3 7V19Q3 21 5 21H17Q19 21 19 19V12M10 14L11 10L19 2L22 5L14 13ZM17 4L20 7"
+        }
+        "pin" => "M8 3H16M9 3V9L5 14V15H19V14L15 9V3M12 15V22",
+        "close" => "M6 6L18 18M6 18L18 6",
+        "search" => "M17 10A7 7 0 1 1 3 10A7 7 0 1 1 17 10M15 15L21 21",
+        "menu" => "M4 12H4.4M11.8 12H12.2M19.6 12H20",
+        "check" => "M4 12L9 17L20 6",
+        _ => "M6 3H18Q20 3 20 5V15L14 21H6Q4 21 4 19V5Q4 3 6 3ZM14 21V15H20M8 8H16M8 12H13",
+    };
+    let width = if name == "menu" { 3.2 } else { 1.7 };
+    svg().data(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" fill="none" stroke="black" stroke-width="{width}" stroke-linecap="round" stroke-linejoin="round"><path d="{path}"/></svg>"#).as_bytes()).size(px(17.))
+}
+
+fn styled(
+    text: &str,
+    spans: &[(Range<usize>, Kind)],
+    selected: Range<usize>,
+    p: Palette,
+) -> StyledText {
+    let mut highlights = Vec::new();
+    let mut fonts = Vec::new();
+    let mut pos = 0;
+    let mut add = |r: Range<usize>, k: Kind| {
+        if r.is_empty() {
+            return;
+        }
+        let mut h = HighlightStyle::default();
+        match k {
+            Kind::Marker => h.color = Some(p.muted),
+            Kind::Heading => {
+                h.font_weight = Some(FontWeight::BOLD);
+                h.color = Some(p.accent)
+            }
+            Kind::Strong => h.font_weight = Some(FontWeight::BOLD),
+            Kind::Emphasis => h.font_style = Some(FontStyle::Italic),
+            Kind::Code => {
+                h.background_color = Some(p.hover);
+                fonts.push((r.clone(), SharedString::from("Cascadia Mono")));
+            }
+            Kind::Done => {
+                h.color = Some(p.muted);
+                h.strikethrough = Some(StrikethroughStyle {
+                    thickness: px(1.),
+                    color: Some(p.muted),
+                })
+            }
+            Kind::Plain => {}
+        }
+        let a = r.start.max(selected.start);
+        let b = r.end.min(selected.end);
+        if a < b {
+            if r.start < a {
+                highlights.push((r.start..a, h))
+            }
+            highlights.push((
+                a..b,
+                HighlightStyle {
+                    background_color: Some(p.accent.opacity(0.32)),
+                    ..h
+                },
+            ));
+            if b < r.end {
+                highlights.push((b..r.end, h))
+            }
+        } else {
+            highlights.push((r, h))
+        }
+    };
+    for (r, kind) in spans {
+        if pos < r.start {
+            add(pos..r.start, Kind::Plain)
+        }
+        add(r.clone(), *kind);
+        pos = r.end;
+    }
+    if pos < text.len() {
+        add(pos..text.len(), Kind::Plain)
+    }
+    StyledText::new(text.to_owned())
+        .with_highlights(highlights)
+        .with_font_family_overrides(fonts)
+}
+
+impl Notes {
+    fn button(
+        &self,
+        id: &'static str,
+        cmd: Cmd,
+        active: bool,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        div()
+            .id(id)
+            .size(px(30.))
+            .rounded(px(8.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(if active { p.accent } else { p.muted })
+            .when(active, |d| d.bg(p.selected))
+            .hover(move |d| d.bg(p.hover).text_color(p.text))
+            .cursor_pointer()
+            .child(icon(id).text_color(if active { p.accent } else { p.muted }))
+            .on_click(cx.listener(move |s, _, _, cx| s.run(cmd, cx)))
+    }
+    fn header(&self, p: Palette, cx: &Context<Self>) -> Div {
+        let name = self.current().map_or("Untitled", |n| &n.title);
+        div()
+            .h(px(48.))
+            .px(px(12.))
+            .flex()
+            .items_center()
+            .gap(px(3.))
+            .flex_shrink_0()
+            .child(self.button("sidebar", Cmd::Sidebar, self.session.sidebar, p, cx))
+            .child(self.button("new", Cmd::New, false, p, cx))
+            .child(
+                div()
+                    .w(px(33.))
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .child(
+                div()
+                    .h_full()
+                    .flex_1()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .child(
+                div()
+                    .id("title")
+                    .max_w(relative(0.36))
+                    .px(px(10.))
+                    .py(px(5.))
+                    .rounded(px(7.))
+                    .truncate()
+                    .cursor_pointer()
+                    .hover(move |d| d.bg(p.hover))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(name.to_owned())
+                    .on_click(cx.listener(|s, _, _, cx| s.run(Cmd::Rename, cx))),
+            )
+            .child(
+                div()
+                    .h_full()
+                    .flex_1()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .child(self.button("pin", Cmd::Pin, self.session.pinned, p, cx))
+            .child(self.button("menu", Cmd::Palette, false, p, cx))
+            .child(self.button("close", Cmd::Hide, false, p, cx))
+    }
+    fn editor(&mut self, body: bool, p: Palette, w: &Window, cx: &Context<Self>) -> Div {
+        let active = if body { self.mode == Mode::Write } else { true };
+        let b = if body { &self.body } else { &self.field };
+        let placeholder = if body {
+            "Start writing…"
+        } else {
+            match self.mode {
+                Mode::Search => "Search notes",
+                Mode::Rename => "Note name",
+                _ => "Type a command…",
+            }
+        };
+        let mut text = if b.text.is_empty() {
+            placeholder.to_owned()
+        } else {
+            b.text.clone()
+        };
+        // A final space gives the caret a measurable last line after Enter.
+        if text.ends_with('\n') {
+            text.push(' ')
+        }
+        let spans = if body { markdown::spans(&text) } else { vec![] };
+        let selection = if active { b.selection() } else { 0..0 };
+        let show_caret = active && selection.is_empty() && w.is_window_active();
+        let styled = styled(&text, &spans, selection, p);
+        let layout = styled.layout().clone();
+        let pos = b.head;
+        let mut content = div()
+            .relative()
+            .w_full()
+            .flex_shrink_0()
+            .cursor_text()
+            .text_color(if b.text.is_empty() {
+                p.muted.opacity(0.75)
+            } else {
+                p.text
+            })
+            .when(body, |d| {
+                d.text_size(px(16. * self.look.scale))
+                    .line_height(px(26. * self.look.scale))
+            })
+            .when(!body, |d| {
+                d.text_size(px(14.))
+                    .line_height(px(24.))
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+            })
+            .child(styled);
+        if active {
+            self.layout = Some(layout.clone());
+            let entity = cx.entity();
+            let focus = self.focus.clone();
+            let scroll = self.scroll.clone();
+            let reveal = std::mem::take(&mut self.reveal);
+            content = content
+                .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse))
+                .child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, w, cx| {
+                            w.handle_input(
+                                &focus,
+                                ElementInputHandler::new(bounds, entity.clone()),
+                                cx,
+                            );
+                            if let Some(at) = layout.position_for_index(pos) {
+                                let h = layout.line_height();
+                                if show_caret {
+                                    w.paint_quad(fill(
+                                        Bounds::new(
+                                            point(at.x, at.y + px(2.)),
+                                            size(px(1.6), h - px(4.)),
+                                        ),
+                                        p.accent,
+                                    ))
+                                }
+                                if body && reveal {
+                                    let viewport = scroll.bounds();
+                                    let delta = if at.y < viewport.top() {
+                                        viewport.top() - at.y
+                                    } else if at.y + h > viewport.bottom() {
+                                        viewport.bottom() - at.y - h
+                                    } else {
+                                        px(0.)
+                                    };
+                                    if delta != px(0.) {
+                                        scroll.set_offset(scroll.offset() + point(px(0.), delta));
+                                        w.on_next_frame(move |_, cx| cx.notify(entity.entity_id()))
+                                    }
+                                }
+                            }
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+        }
+        content
+    }
+    fn sidebar(&mut self, p: Palette, w: &Window, cx: &Context<Self>) -> Div {
+        let searching = self.mode == Mode::Search;
+        let mut field = div()
+            .id("search")
+            .flex()
+            .items_center()
+            .gap(px(7.))
+            .px(px(9.))
+            .h(px(34.))
+            .rounded(px(9.))
+            .bg(p.hover)
+            .cursor_text()
+            .text_color(p.muted)
+            .child(icon("search").text_color(p.muted));
+        if searching {
+            field = field.child(div().flex_1().min_w_0().child(self.editor(false, p, w, cx)))
+        } else {
+            field = field
+                .child("Search notes")
+                .on_click(cx.listener(|s, _, _, cx| s.run(Cmd::Search, cx)))
+        }
+        let count = if searching {
+            self.results.len()
+        } else {
+            self.notes.len()
+        };
+        let entity = cx.entity();
+        let rows = if count == 0 {
+            div()
+                .p(px(12.))
+                .text_color(p.muted)
+                .child(if searching {
+                    "No matches"
+                } else {
+                    "No saved notes"
+                })
+                .into_any_element()
+        } else {
+            uniform_list("notes", count, move |range, _, cx| {
+                let app = entity.read(cx);
+                range
+                    .map(|i| {
+                        let index = if searching { app.results[i] } else { i };
+                        let note = &app.notes[index];
+                        let chosen = if searching {
+                            app.cursor == i
+                        } else {
+                            app.active == Some(index)
+                        };
+                        div().h(px(63.)).child(
+                            div()
+                                .id(("note", i))
+                                .rounded(px(9.))
+                                .p(px(10.))
+                                .h(px(60.))
+                                .cursor_pointer()
+                                .when(chosen, |d| d.bg(p.selected))
+                                .hover(move |d| d.bg(p.hover))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(note.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .mt(px(3.))
+                                        .text_size(px(12.))
+                                        .truncate()
+                                        .text_color(p.muted)
+                                        .child(if note.preview.is_empty() {
+                                            "Empty note".to_string()
+                                        } else {
+                                            note.preview.clone()
+                                        }),
+                                )
+                                .on_click({
+                                    let this = entity.clone();
+                                    move |_, _, cx| {
+                                        this.update(cx, |s, cx| {
+                                            s.queue(Action::Open(s.notes[index].title.clone()), cx)
+                                        })
+                                    }
+                                }),
+                        )
+                    })
+                    .collect()
+            })
+            .flex_1()
+            .min_h_0()
+            .track_scroll(&self.note_list)
+            .into_any_element()
+        };
+        div()
+            .w(px(if w.viewport_size().width < px(520.) {
+                162.
+            } else {
+                210.
+            }))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .p(px(10.))
+            .gap(px(10.))
+            .bg(p.rail)
+            .rounded(px(13.))
+            .ml(px(10.))
+            .child(field)
+            .child(rows)
+    }
+    fn dialog(&mut self, p: Palette, w: &Window, cx: &Context<Self>) -> AnyElement {
+        let mut card = div()
+            .id("card")
+            .flex()
+            .flex_col()
+            .w(relative(0.86))
+            .max_w(px(430.))
+            .max_h(relative(0.84))
+            .bg(p.panel)
+            .rounded(px(16.))
+            .shadow_lg()
+            .p(px(10.))
+            .gap(px(6.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        if self.mode == Mode::Palette {
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .p(px(8.))
+                    .text_color(p.muted)
+                    .child(icon("search").text_color(p.muted))
+                    .child(div().flex_1().min_w_0().child(self.editor(false, p, w, cx))),
+            );
+            let mut list = div()
+                .id("commands")
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&self.list);
+            if self.results.is_empty() {
+                list = list.child(
+                    div()
+                        .p(px(12.))
+                        .text_color(p.muted)
+                        .child("No matching commands"),
+                )
+            }
+            for (i, &which) in self.results.iter().enumerate() {
+                let (cmd, label, key) = COMMANDS[which];
+                list = list.child(
+                    div()
+                        .id(("command", which))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px(px(12.))
+                        .h(px(35.))
+                        .rounded(px(8.))
+                        .cursor_pointer()
+                        .when(i == self.cursor, |d| d.bg(p.selected))
+                        .hover(move |d| d.bg(p.hover))
+                        .when(cmd == Cmd::Delete, |d| d.text_color(p.danger))
+                        .child(label)
+                        .child(div().text_size(px(12.)).text_color(p.muted).child(key))
+                        .on_click(cx.listener(move |s, _, _, cx| s.run(cmd, cx))),
+                )
+            }
+            card = card.child(list)
+        } else {
+            let delete = self.mode == Mode::Delete;
+            card = card.p(px(18.)).gap(px(14.)).child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(16.))
+                    .child(if delete {
+                        "Move note to trash?"
+                    } else {
+                        "Name your note"
+                    }),
+            );
+            if delete {
+                card = card.child(
+                    div()
+                        .text_color(p.muted)
+                        .child("You can recover the Markdown file from the .trash folder."),
+                )
+            } else {
+                card = card.child(
+                    div()
+                        .p(px(9.))
+                        .rounded(px(8.))
+                        .bg(p.hover)
+                        .child(self.editor(false, p, w, cx)),
+                )
+            }
+            card = card.child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .id("cancel")
+                            .px(px(10.))
+                            .py(px(7.))
+                            .cursor_pointer()
+                            .child("Cancel")
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.mode(Mode::Write, "");
+                                cx.notify()
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("accept")
+                            .rounded(px(8.))
+                            .bg(p.hover)
+                            .px(px(14.))
+                            .py(px(7.))
+                            .cursor_pointer()
+                            .text_color(if delete { p.danger } else { p.accent })
+                            .child(if delete { "Delete" } else { "Save" })
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.accept(cx);
+                                cx.notify()
+                            })),
+                    ),
+            )
+        }
+        let outer = div()
+            .id("overlay")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(black().opacity(0.22))
+            .flex()
+            .justify_center()
+            .items_start()
+            .pt(px(42.))
+            .child(card)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|s, _, _, cx| {
+                    s.mode(Mode::Write, "");
+                    cx.notify()
+                }),
+            );
+        if self.look.reduce_motion || cx.reduce_motion() {
+            outer.into_any_element()
+        } else {
+            outer
+                .with_animation(
+                    "appear",
+                    Animation::new(Duration::from_millis(120)),
+                    |d, t| d.opacity(1. - (1. - t).powi(3)),
+                )
+                .into_any_element()
+        }
+    }
+}
+impl Render for Notes {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::new(self, w);
+        let mut root = div()
+            .id("rustynotes")
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(p.bg)
+            .font_family(self.look.font.clone().unwrap_or_else(|| "Segoe UI".into()))
+            .text_size(px(13.))
+            .text_color(p.text)
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key))
+            .on_mouse_move(cx.listener(Self::drag))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|s, _, _, _| s.dragging = false),
+            )
+            .child(self.header(p, cx));
+        let mut main = div().flex().flex_1().min_h_0();
+        if self.session.sidebar || self.mode == Mode::Search {
+            main = main.child(self.sidebar(p, w, cx))
+        }
+        let write = self.editor(true, p, w, cx);
+        let editor = div()
+            .id("editor")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .px(px(26.))
+            .py(px(12.))
+            .cursor_text()
+            .child(write)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|s, e, w, cx| {
+                    if s.mode == Mode::Search {
+                        s.mode(Mode::Write, "");
+                        cx.notify()
+                    } else if s.mode == Mode::Write && !s.dragging {
+                        s.mouse(e, w, cx)
+                    }
+                }),
+            );
+        let label = if self.busy == Busy::Loading {
+            "Loading…"
+        } else if self.busy == Busy::Saving {
+            "Saving…"
+        } else if self.dirty {
+            "Unsaved"
+        } else if self.active.is_none() {
+            "New note"
+        } else {
+            "Saved"
+        };
+        let mut footer = div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_between()
+            .min_h(px(35.))
+            .px(px(19.))
+            .text_color(p.muted)
+            .text_size(px(12.));
+        if let Some(msg) = self.error.clone() {
+            footer = footer.child(
+                div()
+                    .id("error")
+                    .cursor_pointer()
+                    .text_color(p.danger)
+                    .child(msg)
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.error = None;
+                        cx.notify()
+                    })),
+            )
+        } else {
+            footer = footer
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .when(label == "Saved", |d| {
+                            d.child(icon("check").size(px(14.)).text_color(p.muted))
+                        })
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .id("keys")
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .hover(move |d| d.text_color(p.text))
+                        .child("Commands")
+                        .child(
+                            div()
+                                .rounded(px(5.))
+                                .px(px(5.))
+                                .py(px(2.))
+                                .bg(p.hover)
+                                .child("Ctrl K"),
+                        )
+                        .on_click(cx.listener(|s, _, _, cx| s.run(Cmd::Palette, cx))),
+                )
+        }
+        root = root.child(main.child(editor)).child(footer);
+        if matches!(self.mode, Mode::Palette | Mode::Rename | Mode::Delete) {
+            root = root.child(self.dialog(p, w, cx))
+        }
+        root
+    }
+}
