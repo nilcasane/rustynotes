@@ -24,6 +24,23 @@ const TRAY: u32 = WM_APP + 213;
 const COPY: usize = 0x48594e31;
 static EVENTS: OnceLock<Sender<Launch>> = OnceLock::new();
 static RESTART: OnceLock<u32> = OnceLock::new();
+
+/// RustyFiles' registered Open/Save dialog inherits this process's environment.
+/// A custom config directory or instance name selects a different instance group,
+/// and multi-instance mode disables forwarding to the running desktop altogether.
+/// Call once after reading appearance settings, before GPUI creates any dialogs.
+pub fn use_default_picker_session() {
+    for key in [
+        "RUSTYFILES_CONFIG_DIR",
+        "RUSTYFILES_INSTANCE",
+        "RUSTYFILES_MULTI_INSTANCE",
+    ] {
+        // SAFETY: Windows supports process-local environment changes. No registry,
+        // parent environment or user profile is modified.
+        unsafe { std::env::remove_var(key) };
+    }
+}
+
 pub fn message(text: &str) {
     unsafe {
         MessageBoxW(
@@ -58,7 +75,11 @@ unsafe extern "system" fn find(hwnd: HWND, param: LPARAM) -> i32 {
     }
     1
 }
-pub fn acquire(home: &Path, args: &[String]) -> Result<Option<Instance>, String> {
+pub fn acquire(
+    home: &Path,
+    args: &[String],
+    restart: Option<u32>,
+) -> Result<Option<Instance>, String> {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hash = DefaultHasher::new();
     home.to_string_lossy().to_lowercase().hash(&mut hash);
@@ -90,9 +111,19 @@ pub fn acquire(home: &Path, args: &[String]) -> Result<Option<Instance>, String>
         }
         let mut pid = 0;
         GetWindowThreadProcessId(ctx.window, &mut pid);
+        if restart.is_some_and(|expected| expected != pid) {
+            return Err("Another RustyNotes profile owns this window. Restart cancelled.".into());
+        }
         AllowSetForegroundWindow(pid);
         let mut bytes = toml::to_string(&Wire {
-            args: args.to_vec(),
+            // Older versions ignore the extra field and handle a normal, save-aware quit.
+            args: if restart.is_some() {
+                vec!["--quit".into()]
+            } else {
+                args.to_vec()
+            },
+            cwd: std::env::current_dir().map_err(|e| e.to_string())?,
+            restart,
         })
         .map_err(|e| e.to_string())?
         .into_bytes();
@@ -121,6 +152,9 @@ pub fn acquire(home: &Path, args: &[String]) -> Result<Option<Instance>, String>
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Wire {
     args: Vec<String>,
+    #[serde(default)]
+    cwd: std::path::PathBuf,
+    restart: Option<u32>,
 }
 fn dispatch(request: Request) {
     if let Some(tx) = EVENTS.get() {
@@ -130,21 +164,18 @@ fn dispatch(request: Request) {
         });
     }
 }
-fn notification(hwnd: HWND) -> NOTIFYICONDATAW {
+fn notification(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
     let mut data = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
         uID: 1,
         uFlags: NIF_ICON | NIF_TIP | NIF_MESSAGE,
         uCallbackMessage: TRAY,
+        hIcon: icon,
         ..Default::default()
     };
     let tip = wide("RustyNotes");
     data.szTip[..tip.len()].copy_from_slice(&tip);
-    data.hIcon = unsafe { LoadIconW(GetModuleHandleW(null()), 1usize as _) };
-    if data.hIcon.is_null() {
-        data.hIcon = unsafe { LoadIconW(null_mut(), IDI_APPLICATION) }
-    }
     data
 }
 fn menu(hwnd: HWND) {
@@ -196,7 +227,7 @@ unsafe extern "system" fn subclass(
     wp: WPARAM,
     lp: LPARAM,
     _id: usize,
-    _data: usize,
+    tray_icon: usize,
 ) -> LRESULT {
     match msg {
         WM_HOTKEY if wp == 1 => dispatch(Request::Toggle),
@@ -209,9 +240,15 @@ unsafe extern "system" fn subclass(
                 };
                 if let Ok(s) = std::str::from_utf8(b)
                     && let Ok(wire) = toml::from_str::<Wire>(s)
-                    && let Ok(l) = config::parse(wire.args)
+                    && let Ok(mut l) = config::parse_at(wire.args, &wire.cwd)
                     && let Some(tx) = EVENTS.get()
                 {
+                    if let Some(pid) = wire.restart {
+                        if pid != std::process::id() || l.request != Request::Quit {
+                            return 0;
+                        }
+                        l.request = Request::Restart(pid);
+                    }
                     return tx.try_send(l).is_ok() as isize;
                 }
             }
@@ -222,7 +259,7 @@ unsafe extern "system" fn subclass(
             _ => {}
         },
         m if Some(&m) == RESTART.get() && m != 0 => unsafe {
-            Shell_NotifyIconW(NIM_ADD, &notification(hwnd));
+            Shell_NotifyIconW(NIM_ADD, &notification(hwnd, tray_icon as HICON));
         },
         _ => return unsafe { DefSubclassProc(hwnd, msg, wp, lp) },
     }
@@ -266,6 +303,7 @@ fn hotkey(spec: &str) -> Option<(u32, u32)> {
 pub struct Native {
     pub hwnd: HWND,
     instance: Instance,
+    small_icon: HICON,
 }
 impl Native {
     pub fn install(
@@ -276,16 +314,36 @@ impl Native {
     ) -> Result<(Self, Option<String>), String> {
         let _ = EVENTS.set(tx);
         let mut error = None;
+        let small_icon;
         unsafe {
             let _ = RESTART.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()));
-            if SetWindowSubclass(hwnd, Some(subclass), 1, 0) == 0
-                || SetPropW(hwnd, instance.1.as_ptr(), std::ptr::dangling_mut()) == 0
-            {
+            let module = GetModuleHandleW(null());
+            // MAKEINTRESOURCEW(1) identifies the icon group in rustynotes.rc.
+            let resource = std::ptr::without_provenance::<u16>(1);
+            let large_icon = LoadIconW(module, resource);
+            // Ask for the small artwork at the shell's scale instead of shrinking the taskbar icon.
+            small_icon = LoadImageW(
+                module,
+                resource,
+                IMAGE_ICON,
+                GetSystemMetrics(SM_CXSMICON),
+                GetSystemMetrics(SM_CYSMICON),
+                0,
+            );
+            if small_icon.is_null() {
                 return Err(io::Error::last_os_error().to_string());
             }
-            let data = notification(hwnd);
-            SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, data.hIcon as isize);
-            SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, data.hIcon as isize);
+            if SetWindowSubclass(hwnd, Some(subclass), 1, small_icon as usize) == 0
+                || SetPropW(hwnd, instance.1.as_ptr(), std::ptr::dangling_mut()) == 0
+            {
+                let error = io::Error::last_os_error();
+                RemoveWindowSubclass(hwnd, Some(subclass), 1);
+                DestroyIcon(small_icon);
+                return Err(error.to_string());
+            }
+            let data = notification(hwnd, small_icon);
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, large_icon as isize);
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, small_icon as isize);
             if Shell_NotifyIconW(NIM_ADD, &data) == 0 {
                 error = Some("Tray unavailable. Run RustyNotes again to show it.".into());
             }
@@ -295,7 +353,14 @@ impl Native {
                 error = Some(format!("Hotkey {spec} unavailable. Edit settings.toml."))
             }
         }
-        Ok((Self { hwnd, instance }, error))
+        Ok((
+            Self {
+                hwnd,
+                instance,
+                small_icon,
+            },
+            error,
+        ))
     }
     pub fn visible(&self) -> bool {
         unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 }
@@ -339,10 +404,12 @@ impl Native {
 impl Drop for Native {
     fn drop(&mut self) {
         unsafe {
-            Shell_NotifyIconW(NIM_DELETE, &notification(self.hwnd));
+            Shell_NotifyIconW(NIM_DELETE, &notification(self.hwnd, self.small_icon));
             RemovePropW(self.hwnd, self.instance.1.as_ptr());
             UnregisterHotKey(self.hwnd, 1);
             RemoveWindowSubclass(self.hwnd, Some(subclass), 1);
+            SendMessageW(self.hwnd, WM_SETICON, ICON_SMALL as usize, 0);
+            DestroyIcon(self.small_icon);
         }
     }
 }
@@ -386,6 +453,31 @@ pub fn startup(home: &Path, enabled: bool) -> io::Result<()> {
         Err(io::Error::from_raw_os_error(code as i32))
     }
 }
+#[test]
+fn picker_inherits_default_session() {
+    // Exercise environment changes in a child so other tests keep their settings.
+    const CHILD: &str = "RUSTYNOTES_PICKER_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(CHILD, "1")
+            .env("RUSTYFILES_CONFIG_DIR", "test-host")
+            .env("RUSTYFILES_INSTANCE", "test")
+            .env("RUSTYFILES_MULTI_INSTANCE", "1")
+            .env("RUSTYNOTES_HOME", "test-notes")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+        return;
+    }
+    use_default_picker_session();
+    assert!(std::env::var_os("RUSTYFILES_CONFIG_DIR").is_none());
+    assert!(std::env::var_os("RUSTYFILES_INSTANCE").is_none());
+    assert!(std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none());
+    assert_eq!(config::home().unwrap(), Path::new("test-notes"));
+}
+
 #[test]
 fn chords() {
     assert_eq!(

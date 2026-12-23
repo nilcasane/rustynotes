@@ -1,7 +1,9 @@
 #![windows_subsystem = "windows"]
 mod config;
+mod document;
 mod edit;
 mod markdown;
+mod restart;
 mod search;
 mod store;
 mod ui;
@@ -22,7 +24,7 @@ fn start() -> Result<(), String> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         windows::message(
-            "RustyNotes 0.1.0\n\n--create [title]\n--open <title>\n--search <text>\n--settings\n--toggle\n--resident\n--quit",
+            "RustyNotes 0.1.0\n\nrustynotes.exe [file ...]\n--create [filename]\n--open <title or path>\n--search <text>\n--settings\n--toggle\n--resident\n--quit",
         );
         return Ok(());
     }
@@ -34,9 +36,17 @@ fn start() -> Result<(), String> {
         windows::startup(&home, false).map_err(|e| e.to_string())?;
         let _ = std::fs::remove_file(&marker);
     }
-    let Some(instance) = windows::acquire(&home, &args)? else {
+    let restart = if let Request::Restart(pid) = launch.request {
+        Some(pid)
+    } else {
+        None
+    };
+    let Some(instance) = windows::acquire(&home, &args, restart)? else {
         return Ok(());
     };
+    if restart.is_some() {
+        return Err("The requested RustyNotes profile is not running.".into());
+    }
     if matches!(launch.request, Request::Quit | Request::Uninstall) {
         return Ok(());
     }
@@ -50,6 +60,7 @@ fn start() -> Result<(), String> {
         }
     }
     let look = config::rusty_look();
+    windows::use_default_picker_session();
     let theme = if settings.theme == Theme::Auto {
         look.theme.or(launch.theme).unwrap_or(Theme::System)
     } else {

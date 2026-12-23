@@ -2,7 +2,13 @@
 
 ## Interaction
 
-Start with a compact 650 × 455 resizable sheet. Use Windows 11 rounded corners, system shadow and tinted Mica, a thin draggable header and an uninterrupted writing column. The header groups sidebar and new note on the left, the current filename, then pin, command and hide controls. Keep the title editable by click or F2. Use Segoe UI, generous line height, muted Markdown punctuation, warm amber selection accents on charcoal or warm white, and monospace code. Keep the source visible while typing so cursor positions match the file. The bottom edge reports save state and a short keyboard hint. An optional contrasting rail shows a search field and compact two-line note previews. Ctrl+K opens a floating, shadowed command list with a short fade. Errors stay visible. Deletion requires confirmation and moves the original to local trash.
+Start with a compact 650 × 455 resizable sheet. Use Windows 11 rounded corners, system shadow and tinted Mica, a thin draggable header and an uninterrupted writing column. The header groups sidebar and new note on the left, the current filename, then pin, command and hide controls. Keep the title editable by click or F2. Use Segoe UI, generous line height, muted Markdown punctuation, warm amber selection accents on charcoal or warm white, and monospace code. Keep the source visible while typing so cursor positions match the file. The bottom edge reports save state and a short keyboard hint. An optional contrasting rail shows a search field and compact two-line note previews. Ctrl+K opens a floating, shadowed command list with a short fade. Errors stay visible. Delete moves a focused sidebar note to local trash. The delete command asks for confirmation.
+
+## Text files
+
+The folder button, Explorer launch paths and file drops feed one queue. The worker opens each document by full path, checks for binary data and decodes the text before sending it to the editor. Only Markdown extensions enable formatting commands. The status bar shows the encoding and line endings. Ctrl+F searches the current document and Ctrl+P searches across documents.
+
+The library scans common text extensions and autosaves. Standalone files keep their original location and require explicit saves. Before switching away from unsaved work, pause the queue for Save, Discard or Cancel. Save As writes a UTF-8 copy. Only library notes can be renamed or moved to note trash.
 
 ## Boundaries and milestones
 

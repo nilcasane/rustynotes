@@ -35,6 +35,7 @@ impl Notes {
         cx.notify()
     }
     pub(super) fn mouse(&mut self, e: &MouseDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_focused = false;
         w.focus(&self.focus, cx);
         let i = self.index(e.position);
         let b = self.edit();
@@ -46,6 +47,7 @@ impl Notes {
             .iter()
             .any(|m| text.trim_start().starts_with(m));
         if checkbox
+            && self.markdown()
             && (start + 2..=start + 5).contains(&i)
             && e.click_count == 1
             && !e.modifiers.shift
@@ -87,15 +89,20 @@ impl Notes {
         Some(match (m.control, m.shift, key) {
             (true, false, "k") => Cmd::Palette,
             (true, false, "n") => Cmd::New,
+            (true, true, "n") => Cmd::NewText,
+            (true, false, "o") => Cmd::OpenFile,
+            (true, false, "s") => Cmd::Save,
+            (true, true, "s") => Cmd::SaveAs,
             (true, false, "r") => Cmd::Reload,
-            (true, false, "p" | "f") => Cmd::Search,
+            (true, false, "p") => Cmd::Search,
+            (true, false, "f") => Cmd::Find,
             (true, true, "p") => Cmd::Pin,
             (false, false, "f2") => Cmd::Rename,
             (true, false, "d") => Cmd::Duplicate,
             (true, true, "d") => Cmd::Delete,
             (true, false, "\\") => Cmd::Sidebar,
             (true, false, "q") => Cmd::Quit,
-            (true, false, "w") => Cmd::Hide,
+            (true, false, "w") => Cmd::Close,
             (true, false, ",") => Cmd::Settings,
             (true, false, "enter") if self.mode == Mode::Write => Cmd::Check,
             (true, false, "1") if self.mode == Mode::Write => Cmd::Heading,
@@ -112,7 +119,59 @@ impl Notes {
         if e.prefer_character_input && m.alt {
             return;
         }
-        if key == "escape" {
+        if self.sidebar_focused && self.mode == Mode::Write {
+            match key {
+                "delete" => {
+                    if !e.is_held
+                        && m == Modifiers::default()
+                        && !self.locked()
+                        && self.current().is_some_and(|n| !n.external)
+                    {
+                        self.queue(Action::Trash, cx);
+                    }
+                }
+                "up" | "down" if m == Modifiers::default() => {
+                    if let Some(i) = self.active {
+                        let next = if key == "up" {
+                            i.saturating_sub(1)
+                        } else {
+                            i + 1
+                        };
+                        if let Some(note) = self.notes.get(next) {
+                            self.queue(
+                                Action::Select(note.path.clone(), SelectionSource::Sidebar),
+                                cx,
+                            );
+                        }
+                    }
+                }
+                "enter" | "escape" if m == Modifiers::default() => self.sidebar_focused = false,
+                _ => {
+                    self.sidebar_focused = false;
+                    return self.editor_key(e, w, cx);
+                }
+            }
+            w.prevent_default();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        self.editor_key(e, w, cx)
+    }
+
+    fn editor_key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        let key = e.keystroke.key.as_str();
+        let m = e.keystroke.modifiers;
+        if self.mode == Mode::Confirm {
+            match key {
+                "escape" => self.cancel(),
+                "enter" => self.accept(cx),
+                "d" if m.alt => self.discard(cx),
+                _ => {}
+            }
+        } else if key == "f3" && matches!(self.mode, Mode::Find | Mode::Write) {
+            self.find(m.shift)
+        } else if key == "escape" {
             if self.error.take().is_none() {
                 if self.mode == Mode::Write {
                     self.hide(cx)
@@ -124,8 +183,8 @@ impl Notes {
             if !e.is_held {
                 self.run(cmd, cx)
             }
-        } else if m.control && key == "s" {
-            self.flush(cx)
+        } else if self.mode == Mode::Find && key == "enter" {
+            self.find(m.shift)
         } else if self.mode != Mode::Write && key == "enter" {
             self.accept(cx)
         } else if matches!(self.mode, Mode::Search | Mode::Palette) && matches!(key, "up" | "down")
@@ -203,11 +262,19 @@ impl Notes {
                     }
                 }
                 (false, "enter") => {
-                    self.edit().enter();
+                    if self.markdown() {
+                        self.edit().enter()
+                    } else {
+                        self.edit().insert("\n")
+                    }
                     changed = true
                 }
                 (false, "tab") if self.mode == Mode::Write => {
-                    self.edit().insert("    ");
+                    if self.markdown() {
+                        self.edit().insert("    ")
+                    } else {
+                        self.edit().insert("\t")
+                    }
                     changed = true
                 }
                 _ => return,
@@ -227,9 +294,12 @@ impl Notes {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.mode == Mode::Delete || self.mode == Mode::Write && self.locked() {
+        if matches!(self.mode, Mode::Delete | Mode::Confirm)
+            || self.mode == Mode::Write && self.locked()
+        {
             return;
         }
+        self.sidebar_focused = false;
         let mut text = s.replace("\r\n", "\n").replace('\r', "\n");
         if self.mode != Mode::Write {
             text = text.replace('\n', " ")

@@ -3,7 +3,7 @@ name = "rustynotes"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Floating native Markdown notes for Windows 11 and RustyFiles"
+description = "Native text editor and Markdown notes for Windows 11 and RustyFiles"
 
 [dependencies]
 gpui = { git = "https://github.com/gelenmedya/rf-gpui", rev = "53f1ec86814bedabd8a926401a0db8a3b95e85cd", default-features = false }
@@ -22,6 +22,9 @@ windows-sys = { version = "0.61", features = [
 
 [build-dependencies]
 embed-resource = "3"
+
+[dev-dependencies]
+resvg = { version = "0.51", default-features = false }
 
 [patch.crates-io]
 accesskit_windows = { git = "https://github.com/gelenmedya/rf-gpui", rev = "53f1ec86814bedabd8a926401a0db8a3b95e85cd" }

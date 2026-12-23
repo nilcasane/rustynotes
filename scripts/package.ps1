@@ -25,7 +25,7 @@ try {
     $output = New-Item -ItemType Directory -Force -Path dist
     $name = "rustynotes-$version-$Arch.zip"
     $zip = Join-Path $output.FullName $name
-    Compress-Archive -LiteralPath $file.FullName, 'LICENSE', 'README.md', 'CHANGELOG.md', 'DESIGN.md', 'rustynotes.png' -DestinationPath $zip -Force
+    Compress-Archive -LiteralPath $file.FullName, 'LICENSE', 'NOTICE.txt', 'README.md', 'CHANGELOG.md', 'DESIGN.md', 'rustynotes.png', 'assets' -DestinationPath $zip -Force
     $archive = [IO.Compression.ZipFile]::OpenRead($zip)
     try {
         $entry = $archive.GetEntry('rustynotes.exe')
@@ -52,10 +52,11 @@ try {
             by = 'community'
             author = $Repository.Split('/')[0]
             source = $url
+            icon = "https://raw.githubusercontent.com/$Repository/main/assets/rustynotes-256.png"
             files = @{ $Arch = @{url = "$url/releases/download/v$version/$name"; sha256 = $hash; size = $size} }
             uninstall = '--uninstall'
-            summary = 'Floating Markdown notes with instant search and a global shortcut.'
-            description = 'Write, organize and search local Markdown files in a small native window. Follows the RustyFiles theme.'
+            summary = 'A floating text editor and Markdown notes with instant search.'
+            description = 'Open plain text files anywhere or keep an autosaved library of notes in a small native window. Follows the RustyFiles theme.'
             usage = 'Open RustyNotes, press Ctrl+Alt+N to toggle it or Ctrl+K for commands.'
         }
         $entry | ConvertTo-Json -Depth 6 | Set-Content -Encoding utf8 (Join-Path $output.FullName "addons-entry-$Arch.json")

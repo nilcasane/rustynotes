@@ -1,7 +1,11 @@
-use crate::config::Session;
+use crate::{
+    config::Session,
+    document::{self, Format},
+    restart::Restart,
+};
 use std::{
     fs::{self, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Write},
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::{
@@ -11,7 +15,7 @@ use std::{
     time::SystemTime,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, ReplaceFileW,
 };
 
 static SERIAL: AtomicU64 = AtomicU64::new(0);
@@ -27,8 +31,10 @@ fn serial() -> String {
     )
 }
 
+fn wide(p: &Path) -> Vec<u16> {
+    p.as_os_str().encode_wide().chain([0]).collect()
+}
 fn move_file(from: &Path, to: &Path, replace: bool) -> io::Result<()> {
-    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
     let flags = MOVEFILE_WRITE_THROUGH
         | if replace {
             MOVEFILE_REPLACE_EXISTING
@@ -44,14 +50,13 @@ fn move_file(from: &Path, to: &Path, replace: bool) -> io::Result<()> {
 }
 
 pub fn atomic(path: &Path, data: &[u8], replace: bool) -> io::Result<()> {
-    atomic_checked(path, data, replace, || Ok(()))
+    atomic_checked(path, data, |tmp| move_file(tmp, path, replace))
 }
 
 fn atomic_checked(
     path: &Path,
     data: &[u8],
-    replace: bool,
-    check: impl FnOnce() -> io::Result<()>,
+    commit: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
     let tmp = path.with_file_name(format!(".rustynotes-{}.tmp", serial()));
     let mut file = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
@@ -59,8 +64,7 @@ fn atomic_checked(
         file.write_all(data)?;
         file.sync_all()?;
         drop(file);
-        check()?;
-        move_file(&tmp, path, replace)
+        commit(&tmp)
     })();
     if result.is_err() {
         let _ = fs::remove_file(tmp);
@@ -74,60 +78,68 @@ pub struct Note {
     pub body: Arc<str>,
     pub index: Arc<str>,
     pub preview: String,
-    // Keep the exact disk representation for optimistic concurrency. Most notes
-    // share this allocation with the normalized editor text.
-    original: Arc<str>,
-    crlf: bool,
-    bom: bool,
+    pub path: PathBuf,
+    pub external: bool,
+    pub format: Format,
+    original: Option<Arc<[u8]>>,
 }
 impl Note {
-    pub fn from_disk(title: String, raw: String) -> Self {
-        let original: Arc<str> = raw.into();
-        let bom = original.starts_with('\u{feff}');
-        let text = original.strip_prefix('\u{feff}').unwrap_or(&original);
-        let crlf = text
-            .split_once('\n')
-            .is_some_and(|(first, _)| first.ends_with('\r'));
-        let body: Arc<str> = if bom || text.contains("\r\n") {
-            text.replace("\r\n", "\n").into()
-        } else {
-            original.clone()
-        };
+    pub fn from_disk(path: PathBuf, raw: Vec<u8>, external: bool) -> io::Result<Self> {
+        let title = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| io::Error::other("Invalid filename"))?
+            .to_owned();
+        let (format, text) = Format::decode(&raw)?;
+        let original = (text.as_bytes() != raw).then(|| raw.into());
+        let body: Arc<str> = text.into();
         let preview = body
             .lines()
             .map(str::trim)
             .find(|s| !s.is_empty())
-            .unwrap_or("")
+            .unwrap_or_default()
             .chars()
             .take(70)
             .collect();
         let lower = body.to_lowercase();
-        Self {
+        let index = if lower == *body {
+            body.clone()
+        } else {
+            lower.into()
+        };
+        Ok(Self {
             title,
-            index: if lower == *body {
-                body.clone()
-            } else {
-                lower.into()
-            },
+            path,
+            body,
+            index,
             preview,
             original,
-            body,
-            crlf,
-            bom,
-        }
+            format,
+            external,
+        })
     }
-    fn encode(&self, text: &str) -> String {
-        let mut out = if self.bom {
-            "\u{feff}".to_owned()
-        } else {
-            String::new()
-        };
-        if self.crlf {
-            out.push_str(&text.replace('\n', "\r\n"))
-        } else {
-            out.push_str(text)
-        }
-        out
+    pub fn markdown(&self) -> bool {
+        document::markdown(&self.path)
+    }
+    fn bytes(&self) -> &[u8] {
+        self.original.as_deref().unwrap_or(self.body.as_bytes())
+    }
+    pub fn stem(&self) -> &str {
+        self.path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&self.title)
+    }
+}
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    a == b || a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+}
+pub fn filename(name: &str, default: &str) -> String {
+    let name = if name.is_empty() { "Untitled" } else { name };
+    if Path::new(name).extension().is_some() {
+        name.to_owned()
+    } else {
+        format!("{name}.{default}")
     }
 }
 pub fn validate(title: &str) -> io::Result<()> {
@@ -161,29 +173,66 @@ pub fn validate(title: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn library_name(title: &str) -> io::Result<()> {
+    validate(title)?;
+    if !document::library_file(Path::new(title)) {
+        return Err(io::Error::other(
+            "This extension isn't indexed in the library. Use Save as for a standalone file.",
+        ));
+    }
+    Ok(())
+}
+
 pub enum Job {
     Load,
+    Open(PathBuf),
+    SaveAs(PathBuf, Arc<str>, Format),
     Create(String, Arc<str>),
     Save(Note, Arc<str>),
     Rename(Note, String),
     Trash(Note),
     State(Session),
+    Restart(Session, Box<Restart>),
+    Restored,
     Stop,
 }
 pub enum Reply {
-    Loaded(Vec<Note>, Option<String>),
+    Loaded(Vec<Note>, Option<String>, Option<Box<Restart>>),
     Created(Note),
+    Opened(Note),
+    OpenFailed(String),
+    SavedAs(Note),
     Saved(Note),
-    Renamed(String, Note),
-    Trashed(String),
+    Renamed(PathBuf, Note),
+    Trashed(PathBuf),
     StateError(String),
     Failed(String),
     Stopped,
 }
 pub struct Store(pub PathBuf);
 impl Store {
-    fn path(&self, title: &str) -> PathBuf {
-        self.0.join(format!("{title}.md"))
+    fn external(&self, path: &Path) -> bool {
+        !path.parent().is_some_and(|p| same_path(p, &self.0)) || !document::library_file(path)
+    }
+    pub(crate) fn open(&self, path: &Path) -> io::Result<Note> {
+        let path = std::path::absolute(path)?;
+        let metadata = fs::symlink_metadata(&path)?;
+        if !metadata.is_file() {
+            return Err(io::Error::other("Select a regular text file."));
+        }
+        let external = self.external(&path);
+        // Avoid allocating an entire large binary dragged in from Explorer.
+        let data = if metadata.len() > 8192 {
+            let mut file = fs::File::open(&path)?;
+            let mut data = Vec::with_capacity(8192);
+            Read::by_ref(&mut file).take(8192).read_to_end(&mut data)?;
+            Format::check_prefix(&data)?;
+            file.read_to_end(&mut data)?;
+            data
+        } else {
+            fs::read(&path)?
+        };
+        Note::from_disk(path, data, external)
     }
     fn load(&self) -> io::Result<Reply> {
         fs::create_dir_all(&self.0)?;
@@ -192,25 +241,11 @@ impl Store {
         for entry in fs::read_dir(&self.0)? {
             let entry = entry?;
             let path = entry.path();
-            if !path
-                .extension()
-                .is_some_and(|s| s.eq_ignore_ascii_case("md"))
-            {
+            if !document::library_file(&path) {
                 continue;
             }
-            let Some(title) = path.file_stem().and_then(|s| s.to_str()) else {
-                skipped += 1;
-                continue;
-            };
-            if !entry.file_type()?.is_file() || validate(title).is_err() {
-                skipped += 1;
-                continue;
-            }
-            match fs::read_to_string(&path) {
-                Ok(raw) => notes.push((
-                    entry.metadata()?.modified()?,
-                    Note::from_disk(title.into(), raw),
-                )),
+            match self.open(&path) {
+                Ok(n) => notes.push((entry.metadata()?.modified()?, n)),
                 Err(_) => skipped += 1,
             }
         }
@@ -218,65 +253,129 @@ impl Store {
         Ok(Reply::Loaded(
             notes.into_iter().map(|(_, n)| n).collect(),
             (skipped > 0).then(|| format!("Skipped {skipped} unreadable or unsupported files")),
+            None,
         ))
     }
-    fn check(&self, n: &Note) -> io::Result<PathBuf> {
-        validate(&n.title)?;
-        let path = self.path(&n.title);
-        if !fs::symlink_metadata(&path)?.is_file() || fs::read(&path)? != n.original.as_bytes() {
+    fn check(&self, n: &Note) -> io::Result<()> {
+        let metadata = fs::symlink_metadata(&n.path)?;
+        if !metadata.is_file()
+            || metadata.len() != n.bytes().len() as u64
+            || fs::read(&n.path)? != n.bytes()
+        {
             return Err(io::Error::other(
-                "File changed on disk. Use Ctrl+D to keep your edits in a copy.",
+                "File changed on disk. Save as a new file to keep your edits.",
             ));
         }
-        Ok(path)
+        Ok(())
+    }
+    fn save(&self, n: &Note, body: &str, format: Format) -> io::Result<Note> {
+        let mut saved = Note::from_disk(n.path.clone(), format.encode(body)?, n.external)?;
+        if &*saved.body != body {
+            return Err(io::Error::other(
+                "Ambiguous encoding. Save as a UTF-8 copy instead.",
+            ));
+        }
+        // A single line or ASCII-only revision carries no evidence of the original format.
+        saved.format = format;
+        // A writable parent does not imply write access to this document.
+        OpenOptions::new().write(true).open(&n.path)?;
+        atomic_checked(&n.path, saved.bytes(), |tmp| {
+            self.check(n)?;
+            // Replace an existing document, retaining its Windows ACL and alternate streams.
+            // Both UTF-16 paths live through the synchronous call. No optional arguments.
+            let ok = unsafe {
+                ReplaceFileW(
+                    wide(&n.path).as_ptr(),
+                    wide(tmp).as_ptr(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        })?;
+        Ok(saved)
     }
     fn run(&self, job: Job) -> io::Result<Reply> {
         match job {
             Job::Load => self.load(),
-            Job::Create(title, body) => {
-                let title = if title.is_empty() { "Untitled" } else { &title };
-                validate(title)?;
+            Job::Open(path) => Ok(match self.open(&path) {
+                Ok(n) => Reply::Opened(n),
+                Err(e) => Reply::OpenFailed(format!(
+                    "{}: {e}",
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                )),
+            }),
+            Job::Create(name, body) => {
+                library_name(&name)?;
+                let path = Path::new(&name);
+                let stem = path.file_stem().unwrap().to_string_lossy();
+                let ext = path
+                    .extension()
+                    .map(|e| format!(".{}", e.to_string_lossy()))
+                    .unwrap_or_default();
                 for count in 1..=10000 {
-                    let name = if count == 1 {
-                        title.into()
+                    let filename = if count == 1 {
+                        name.clone()
                     } else {
-                        format!("{title} {count}")
+                        format!("{stem} {count}{ext}")
                     };
-                    validate(&name)?;
-                    match atomic(&self.path(&name), body.as_bytes(), false) {
-                        Ok(()) => {
-                            return Ok(Reply::Created(Note::from_disk(name, body.to_string())));
-                        }
+                    validate(&filename)?;
+                    let dest = self.0.join(&filename);
+                    let n = Note::from_disk(dest, body.as_bytes().to_vec(), false)?;
+                    match atomic(&n.path, n.bytes(), false) {
+                        Ok(()) => return Ok(Reply::Created(n)),
                         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                         Err(e) => return Err(e),
                     }
                 }
                 Err(io::Error::other("Too many duplicate names"))
             }
-            Job::Save(n, body) => {
-                let raw = n.encode(&body);
-                validate(&n.title)?;
-                atomic_checked(&self.path(&n.title), raw.as_bytes(), true, || {
-                    self.check(&n).map(drop)
-                })?;
-                Ok(Reply::Saved(Note::from_disk(n.title, raw)))
+            Job::Save(n, body) => self.save(&n, &body, n.format).map(Reply::Saved),
+            Job::SaveAs(path, body, format) => {
+                let path = std::path::absolute(path)?;
+                let format = format.utf8_copy();
+                let saved = if path.try_exists()? {
+                    // The Windows Save As dialog already confirms overwrites. Never replace
+                    // a binary file, a symbolic link or a file changed during the write.
+                    self.save(&self.open(&path)?, &body, format)?
+                } else {
+                    let external = self.external(&path);
+                    let mut n = Note::from_disk(path, format.encode(&body)?, external)?;
+                    n.format = format;
+                    atomic(&n.path, n.bytes(), false)?;
+                    n
+                };
+                Ok(Reply::SavedAs(saved))
             }
-            Job::Rename(mut n, title) => {
-                validate(&title)?;
-                move_file(&self.check(&n)?, &self.path(&title), false)?;
-                let old = std::mem::replace(&mut n.title, title);
+            Job::Rename(mut n, name) => {
+                if n.external {
+                    return Err(io::Error::other("Use Save as for an external file."));
+                }
+                library_name(&name)?;
+                self.check(&n)?;
+                let dest = self.0.join(&name);
+                move_file(&n.path, &dest, false)?;
+                let old = std::mem::replace(&mut n.path, dest);
+                n.title = name;
                 Ok(Reply::Renamed(old, n))
             }
             Job::Trash(n) => {
+                if n.external {
+                    return Err(io::Error::other(
+                        "External files are never moved to note trash.",
+                    ));
+                }
+                self.check(&n)?;
                 let dir = self.0.join(".trash");
                 fs::create_dir_all(&dir)?;
-                let dst = dir.join(format!(
-                    "{}-{}.md",
-                    serial(),
-                    n.title.chars().take(100).collect::<String>()
-                ));
-                move_file(&self.check(&n)?, &dst, false)?;
-                Ok(Reply::Trashed(n.title))
+                let dst = dir.join(format!("{}-{}", serial(), n.title));
+                move_file(&n.path, &dst, false)?;
+                Ok(Reply::Trashed(n.path))
             }
             _ => unreachable!(),
         }
@@ -291,17 +390,30 @@ pub fn worker(
     let (out, events) = async_channel::unbounded();
     std::thread::spawn(move || {
         let store = Store(dir);
+        let mut initial = true;
+        let persist = |state: Session| {
+            let text = toml::to_string(&state).map_err(io::Error::other)?;
+            atomic(&home.join("session.toml"), text.as_bytes(), true)
+        };
         for job in rx {
-            let reply = match job {
-                Job::State(state) => {
-                    match toml::to_string(&state)
-                        .map_err(io::Error::other)
-                        .and_then(|s| atomic(&home.join("session.toml"), s.as_bytes(), true))
-                    {
-                        Ok(()) => continue,
-                        Err(e) => Reply::StateError(e.to_string()),
+            let mut reply = match job {
+                Job::State(state) => match persist(state) {
+                    Ok(()) => continue,
+                    Err(e) => Reply::StateError(e.to_string()),
+                },
+                Job::Restart(session, snapshot) => match persist(session)
+                    .and_then(|_| snapshot.save(&home))
+                {
+                    Ok(()) => {
+                        let _ = out.send_blocking(Reply::Stopped);
+                        break;
                     }
-                }
+                    Err(e) => Reply::Failed(format!("Could not save your work for restart: {e}")),
+                },
+                Job::Restored => match Restart::acknowledge(&home) {
+                    Ok(()) => continue,
+                    Err(e) => Reply::StateError(format!("Could not clear restart.toml: {e}")),
+                },
                 Job::Stop => {
                     let _ = out.send_blocking(Reply::Stopped);
                     break;
@@ -310,6 +422,13 @@ pub fn worker(
                     .run(j)
                     .unwrap_or_else(|e| Reply::Failed(e.to_string())),
             };
+            if initial && let Reply::Loaded(notes, warning, snapshot) = &mut reply {
+                initial = false;
+                match Restart::load(&home, &store, notes, warning) {
+                    Ok(state) => *snapshot = state,
+                    Err(e) => *warning = Some(format!("Could not read restart.toml: {e}")),
+                }
+            }
             if out.send_blocking(reply).is_err() {
                 break;
             }
@@ -331,20 +450,111 @@ mod tests {
         assert!(validate("Résumé 📝").is_ok());
     }
     #[test]
+    fn shared_stem_and_library_extensions() -> io::Result<()> {
+        let d = std::env::temp_dir().join(serial());
+        let s = Store(d.clone());
+        s.load()?;
+        s.run(Job::Create(filename("Plan", "md"), "markdown".into()))?;
+        s.run(Job::Create(filename("Plan.txt", "md"), "plain".into()))?;
+        let Reply::Loaded(notes, None, None) = s.load()? else {
+            panic!()
+        };
+        assert_eq!(notes.len(), 2);
+        let plain = notes.into_iter().find(|n| !n.markdown()).unwrap();
+        assert_eq!(plain.title, "Plan.txt");
+        assert!(!plain.external);
+        assert!(
+            s.run(Job::Rename(plain.clone(), "Plan.unknown".into()))
+                .is_err()
+        );
+        s.run(Job::Trash(plain))?;
+        assert_eq!(fs::read_to_string(d.join("Plan.md"))?, "markdown");
+        let entry = fs::read_dir(d.join(".trash"))?.next().unwrap()?;
+        assert!(entry.file_name().to_string_lossy().ends_with("-Plan.txt"));
+        fs::remove_dir_all(d)
+    }
+
+    #[test]
+    fn standalone_round_trip_and_save_as() -> io::Result<()> {
+        let d = std::env::temp_dir().join(serial());
+        let s = Store(d.join("Notes"));
+        s.load()?;
+        let path = d.join("custom.xyz");
+        fs::write(&path, b"caf\xe9\r\n")?;
+        let Reply::Opened(n) = s.run(Job::Open(path.clone()))? else {
+            panic!()
+        };
+        assert!(n.external && !n.markdown());
+        assert!(s.run(Job::Trash(n.clone())).is_err());
+        assert!(s.run(Job::Rename(n.clone(), "new.txt".into())).is_err());
+        let Reply::Saved(n) = s.run(Job::Save(n, "ascii".into()))? else {
+            panic!()
+        };
+        let Reply::Saved(n) = s.run(Job::Save(n, "notes\n€".into()))? else {
+            panic!()
+        };
+        assert!(s.run(Job::Save(n.clone(), "🌍".into())).is_err());
+        let copy = d.join("README");
+        let Reply::SavedAs(new) = s.run(Job::SaveAs(copy.clone(), "notes\n🌍".into(), n.format))?
+        else {
+            panic!()
+        };
+        assert!(new.external);
+        assert_eq!(fs::read_to_string(&copy)?, "notes\r\n🌍");
+        assert_eq!(fs::read(&path)?, b"notes\r\n\x80");
+        assert_eq!(fs::read_dir(&s.0)?.count(), 0);
+        fs::remove_dir_all(d)
+    }
+
+    #[test]
+    fn large_text_and_binary_prefixes() -> io::Result<()> {
+        let d = std::env::temp_dir().join(serial());
+        let s = Store(d.clone());
+        s.load()?;
+        let path = d.join("trace.log");
+        let text = format!("{}💬", "a".repeat(8191));
+        fs::write(&path, &text)?;
+        assert_eq!(&*s.open(&path)?.body, text);
+        fs::write(&path, vec![0; 16384])?;
+        assert!(s.open(&path).is_err());
+        fs::remove_dir_all(d)
+    }
+
+    #[test]
+    fn binary_files_are_never_replaced() -> io::Result<()> {
+        let d = std::env::temp_dir().join(serial());
+        let s = Store(d.clone());
+        s.load()?;
+        let path = d.join("picture.txt");
+        let binary = b"\x89PNG\r\n\x1a\n";
+        fs::write(&path, binary)?;
+        assert!(matches!(
+            s.run(Job::Open(path.clone()))?,
+            Reply::OpenFailed(_)
+        ));
+        assert!(
+            s.run(Job::SaveAs(path.clone(), "data".into(), Format::plain()))
+                .is_err()
+        );
+        assert_eq!(fs::read(&path)?, binary);
+        fs::remove_dir_all(d)
+    }
+
+    #[test]
     fn mixed_line_endings_and_bom() -> io::Result<()> {
         let d = std::env::temp_dir().join(serial());
         let s = Store(d.clone());
         fs::create_dir(&d)?;
         let raw = "\u{feff}one\r\ntwo\n";
-        fs::write(s.path("Mixed"), raw)?;
-        let n = Note::from_disk("Mixed".into(), raw.into());
+        fs::write(d.join("Mixed.md"), raw)?;
+        let n = s.open(&d.join("Mixed.md"))?;
         assert_eq!(&*n.body, "one\ntwo\n");
-        let Reply::Renamed(_, n) = s.run(Job::Rename(n, "Renamed".into()))? else {
+        let Reply::Renamed(_, n) = s.run(Job::Rename(n, "Renamed.md".into()))? else {
             panic!()
         };
-        assert_eq!(fs::read_to_string(s.path("Renamed"))?, raw);
+        assert_eq!(fs::read_to_string(d.join("Renamed.md"))?, raw);
         s.run(Job::Save(n, "ok\n".into()))?;
-        assert_eq!(fs::read_to_string(s.path("Renamed"))?, "\u{feff}ok\r\n");
+        assert_eq!(fs::read_to_string(d.join("Renamed.md"))?, "\u{feff}ok\r\n");
         fs::remove_dir_all(d)
     }
     #[test]
@@ -353,7 +563,7 @@ mod tests {
         fs::create_dir(&d)?;
         let file = d.join("Note.md");
         fs::write(&file, b"safe")?;
-        assert!(atomic_checked(&file, b"new", true, || Err(io::Error::other("aborted"))).is_err());
+        assert!(atomic_checked(&file, b"new", |_| Err(io::Error::other("aborted"))).is_err());
         assert_eq!(fs::read(&file)?, b"safe");
         assert_eq!(fs::read_dir(&d)?.count(), 1);
         fs::remove_dir_all(d)
@@ -363,23 +573,23 @@ mod tests {
         let d = std::env::temp_dir().join(serial());
         let s = Store(d.clone());
         s.load()?;
-        let Reply::Created(n) = s.run(Job::Create("A".into(), "first".into()))? else {
+        let Reply::Created(n) = s.run(Job::Create("A.md".into(), "first".into()))? else {
             panic!()
         };
-        let Reply::Created(copy) = s.run(Job::Create("A".into(), n.body.clone()))? else {
+        let Reply::Created(copy) = s.run(Job::Create("A.md".into(), n.body.clone()))? else {
             panic!()
         };
-        assert_eq!(copy.title, "A 2");
-        assert!(s.run(Job::Rename(copy.clone(), "A".into())).is_err());
+        assert_eq!(copy.title, "A 2.md");
+        assert!(s.run(Job::Rename(copy.clone(), "A.md".into())).is_err());
         let Reply::Saved(n) = s.run(Job::Save(n, "second".into()))? else {
             panic!()
         };
-        let Reply::Renamed(_, n) = s.run(Job::Rename(n, "B".into()))? else {
+        let Reply::Renamed(_, n) = s.run(Job::Rename(n, "B.md".into()))? else {
             panic!()
         };
-        fs::write(s.path("B"), "external")?;
+        fs::write(d.join("B.md"), "external")?;
         assert!(s.run(Job::Save(n, "lost".into())).is_err());
-        assert_eq!(fs::read_to_string(s.path("B"))?, "external");
+        assert_eq!(fs::read_to_string(d.join("B.md"))?, "external");
         s.run(Job::Trash(copy))?;
         assert_eq!(fs::read_dir(d.join(".trash"))?.count(), 1);
         assert_eq!(fs::read_dir(&d)?.count(), 2);

@@ -1,5 +1,56 @@
 use crate::store::Note;
 
+// Keep byte offsets in the original document, even for case mappings like İ.
+pub fn find(
+    text: &str,
+    query: &str,
+    selection: std::ops::Range<usize>,
+    previous: bool,
+) -> Option<std::ops::Range<usize>> {
+    if query.is_empty() {
+        return None;
+    }
+    let query = query.to_lowercase();
+    let test = |(i, _): (usize, char)| {
+        let mut wanted = query.chars();
+        let mut end = i;
+        for ch in text[i..].chars() {
+            for c in ch.to_lowercase() {
+                if wanted.next() != Some(c) {
+                    return None;
+                }
+            }
+            end += ch.len_utf8();
+            if wanted.as_str().is_empty() {
+                return Some(i..end);
+            }
+        }
+        None
+    };
+    if previous {
+        text.char_indices()
+            .rev()
+            .filter_map(test)
+            .find(|r| r.end <= selection.start)
+            .or_else(|| text.char_indices().rev().find_map(test))
+    } else {
+        text.char_indices()
+            .filter(|(i, _)| *i >= selection.end)
+            .find_map(test)
+            .or_else(|| text.char_indices().find_map(test))
+    }
+}
+
+#[test]
+fn find_wraps() {
+    let text = "ÀB 🌿 àb";
+    let first = find(text, "àB", 0..0, false).unwrap();
+    let last = find(text, "Àb", first.clone(), false).unwrap();
+    assert_eq!(&text[last.clone()], "àb");
+    assert_eq!(find(text, "Àb", last, false), Some(first.clone()));
+    assert_eq!(&text[find(text, "àb", first, true).unwrap()], "àb");
+}
+
 // Prefer exact substrings, then short gaps between successive query characters.
 pub fn score(text: &str, query: &str) -> Option<usize> {
     if query.is_empty() {
@@ -42,8 +93,8 @@ pub fn matches(notes: &[Note], query: &str) -> Vec<usize> {
 #[test]
 fn ranking() {
     let notes = [
-        Note::from_disk("General".into(), "Héllo world".into()),
-        Note::from_disk("Héllo".into(), "".into()),
+        Note::from_disk("General.txt".into(), "Héllo world".into(), false).unwrap(),
+        Note::from_disk("Héllo.md".into(), vec![], false).unwrap(),
     ];
     assert_eq!(matches(&notes, "HÉLO"), [1, 0]);
     assert_eq!(matches(&notes, "wrd"), [0]);

@@ -1,6 +1,6 @@
-# RustyNotes
+# <img src="assets/rustynotes-256.png" width="48" alt="" align="absmiddle"> RustyNotes
 
-A small, native Markdown window for Windows 11. Press **Ctrl+Alt+N** to bring it up, type, then press the shortcut again to hide it. Open **Ctrl+K** for commands.
+A native Windows 11 text editor with an autosaved notes library. Press **Ctrl+O** to open a file, **Ctrl+Alt+N** to show or hide the window and **Ctrl+K** for commands.
 
 ![RustyNotes on Windows 11 with the sidebar and inline Markdown](rustynotes.png)
 
@@ -11,7 +11,7 @@ RustyNotes is an independent community add-on for [RustyFiles](https://github.co
 1. Use `rustynotes-0.1.0-x64.zip` on a Windows 11 x64 machine. Compare its SHA-256 with the accompanying `.zip.sha256` from a trusted source.
 2. Extract the archive to a permanent folder and run `rustynotes.exe`. The local build is unsigned.
 3. Start typing. An empty workspace creates a file on the first edit. Click the title to rename it. Click the leftmost icon to show the note list.
-4. Closing the window hides it. Use the tray icon or launch the executable again to bring it back. To exit and finish pending saves, use **Ctrl+Q** or **Quit** in the tray menu.
+4. The close button closes a standalone file or hides the library. Use the tray icon or launch the executable again to bring it back. To exit, use **Ctrl+Q** or **Quit** in the tray menu.
 
 ```powershell
 $zip = 'rustynotes-0.1.0-x64.zip'
@@ -24,28 +24,47 @@ Expand-Archive $zip -DestinationPath .\RustyNotes
 
 Before moving or removing a standalone installation, run `rustynotes.exe --uninstall` to clear its optional startup entry and request a clean shutdown. Notes and preferences are retained. The source checkout does not register RustyNotes in the RustyFiles catalog.
 
+## Open and save text files
+
+Use the folder button, **Ctrl+O**, drag and drop, or File Explorer's **Open with** and choose `rustynotes.exe`. Select multiple files to open them in the sidebar. RustyNotes does not change Windows defaults.
+
+Open and Save As use the registered Windows file dialogs. When RustyFiles handles these dialogs, its picker can forward requests to the running desktop session. RustyNotes reads `RUSTYFILES_CONFIG_DIR` for appearance, then clears it together with `RUSTYFILES_INSTANCE` and `RUSTYFILES_MULTI_INSTANCE` in its own process so test profiles stay out of the picker. Use `RUSTYNOTES_HOME` to isolate notes during testing.
+
+- **Standalone files** stay at their original paths. Use **Ctrl+S** to write changes. Switching files, closing, reloading or quitting prompts you to save, discard or cancel. Esc hides the window and keeps pending edits in memory. Standalone paths are not restored on restart.
+- **Library notes** are saved automatically. Use **Ctrl+N** for a new note. New notes default to plain text. Set `default_extension = "md"` to start them as Markdown. F2 can change a note's extension.
+- **New text files** start with **Ctrl+Shift+N**. Saving opens the Windows Save As dialog. Use **Ctrl+Shift+S** to write a UTF-8 copy of a document under a different name. Saving a recognized type directly in the library makes it an autosaved note.
+
+Open accepts plain text with any extension or none, including source code, logs, CSV, JSON, XML and configuration files. The editor displays raw text. Binary documents such as DOCX, PDF and images are unsupported. Files are loaded into memory, so very large logs can be slow.
+
+RustyNotes detects UTF-8 with or without a BOM, UTF-16 LE/BE with a BOM and falls back to Windows-1252. Check the encoding in the status bar before editing older files. Normal saves retain the detected encoding. Mixed line endings are normalized to the first line ending on edit. New standalone files start with UTF-8 and CRLF.
+
 ## Writing and navigation
 
-Markdown stays visible and editable. Headings, emphasis, strong text, code spans, fenced code, lists and completed tasks are styled in place. Enter continues a list, and Enter on an empty marker exits it. Click the brackets of a task to toggle it. This is a focused Markdown subset with no HTML execution or separate preview.
+Markdown styling applies to `.md`, `.markdown`, `.mdown`, `.mkd` and `.mdx`. Headings, emphasis, strong text, code spans, fenced code, lists and completed tasks are styled in place. Enter continues a list, and Enter on an empty marker exits it. Click the brackets of a task to toggle it. Other files use literal text, tabs and line breaks.
 
 | Shortcut | Action |
 | --- | --- |
 | Ctrl+Alt+N | Show or hide globally while running |
 | Ctrl+K | Search commands |
-| Ctrl+P or Ctrl+F | Find a note by title or content |
+| Ctrl+O, Ctrl+Shift+N | Open files, start a new text file |
+| Ctrl+P | Find a note or open file by title or content |
+| Ctrl+F, F3, Shift+F3 | Find in the current document, next match, previous match |
 | Up / Down, Enter, Esc | Select, accept or dismiss search and commands |
 | Ctrl+\ | Toggle sidebar |
 | Ctrl+N, F2, Ctrl+D | New, rename, duplicate |
+| Delete in the sidebar | Move the selected library note to local trash |
 | Ctrl+Shift+D | Confirm moving the note to local trash |
 | Ctrl+1, Ctrl+Shift+L | Toggle a heading or bullet on the current line |
 | Ctrl+B, Ctrl+I, Ctrl+Shift+C | Wrap text in bold, italic or a code fence |
 | Ctrl+Enter | Make or toggle a task |
 | Ctrl+Z, Ctrl+Y | Undo and redo within the current note |
-| Ctrl+S, Ctrl+R | Save now, reload notes from disk |
+| Ctrl+S, Ctrl+Shift+S | Save, Save as |
+| Ctrl+R | Reload the standalone file or the library from disk |
 | Ctrl+Shift+P | Toggle always on top |
-| Ctrl+, | Open settings in Notepad |
-| Esc or Ctrl+W | Hide the writing window |
-| Ctrl+Q | Save and quit |
+| Ctrl+, | Edit settings in RustyNotes |
+| Esc | Dismiss a dialog or hide the window |
+| Ctrl+W | Close a standalone file or hide the library |
+| Ctrl+Q | Quit RustyNotes |
 
 ## Storage and settings
 
@@ -53,6 +72,7 @@ New installations create `%APPDATA%\RustyNotes\settings.toml`. Existing installa
 
 ```toml
 notes_dir = "Notes"
+default_extension = "txt"
 hotkey = "Ctrl+Alt+N"
 theme = "auto"
 mica = true
@@ -65,15 +85,18 @@ startup = false
 - Startup is opt-in. When enabled the program registers its current executable with `--resident` in the current user's Run key. Disable the option and relaunch to remove that entry. Relaunch from the new location after an update.
 - Set `RUSTYNOTES_HOME` to isolate the entire profile for development. This also suppresses startup registration.
 
-Notes are regular UTF-8 `.md` files directly inside the notes folder. A note title is its filename without the extension. The app indexes titles and bodies in memory, so memory use grows with the collection. Unreadable files are skipped with a warning. Subfolders are excluded. Use **Ctrl+R** after external edits.
+The library indexes common text types directly inside the notes folder, including Markdown, TXT, logs, CSV, configuration and source files. The full list is in `src/document.rs` in the source checkout. Unlisted types can still be opened explicitly as standalone files. The sidebar shows full filenames so `Plan.txt` and `Plan.md` can coexist. Unreadable notes are skipped with a warning. Subfolders are excluded. Use **Ctrl+R** after external edits.
 
-The disk worker coalesces edits over 240 ms, syncs a sibling temporary file and uses a write-through rename. Switching notes and quitting wait for pending writes. A crash can lose changes still in memory. An interrupted write may leave a `.rustynotes-*.tmp` file in the same folder. Compare it with the note before recovering it. Existing BOMs are retained and edited notes use the first line's newline convention.
+The disk worker coalesces library edits over 240 ms and syncs a temporary file in the destination folder before replacing a document. Switching notes and quitting wait for pending writes. A crash can lose changes still in memory. An interrupted write may leave a `.rustynotes-*.tmp` file in the same folder. Compare it with the document before recovering it.
 
-If the on-disk bytes have changed, the app blocks the save. Use **Ctrl+D** to preserve your version as a separate note, then reload. Avoid simultaneous writers. Deleted files go to `.trash` in the notes folder. Move a file back, give it a unique name, then reload. Keep independent backups.
+If the on-disk bytes have changed, the app blocks the save. Use **Ctrl+Shift+S** to preserve your version under another name. Avoid simultaneous writers. Deleted library notes go to `.trash` in the notes folder. Move a file back, give it a unique name, then reload. Keep independent backups.
 
 ## Command line
 
 ```powershell
+.\rustynotes.exe "C:\Work\todo.txt" ".\settings.json"
+.\rustynotes.exe --open ".\logs\build.log"
+.\rustynotes.exe --create "Shopping.txt"
 .\rustynotes.exe --create "Project notes"
 .\rustynotes.exe --open "Project notes"
 .\rustynotes.exe --search "release"
@@ -83,7 +106,7 @@ If the on-disk bytes have changed, the app blocks the save. Use **Ctrl+D** to pr
 .\rustynotes.exe --quit
 ```
 
-`--create` without a title chooses Untitled. Name collisions receive numeric suffixes. Open accepts a title or a filename inside the configured library. Search opens the filtered list. A second invocation forwards a request to the existing instance for that profile. Its exit status reports delivery, and file errors appear in the window. No HyperSearch protocol is assumed. The typed requests in `src/config.rs` and pure search functions in `src/search.rs` provide the extension points.
+`--create` without a title chooses Untitled. Name collisions receive numeric suffixes. With a bare name, `--open` checks the library by filename and then stem before trying the caller's directory. Use a positional path to open a specific file directly. Search opens the filtered list. A second invocation forwards a request to the existing instance for that profile. Its exit status reports delivery, and file errors appear in the window. No HyperSearch protocol is assumed. The typed requests in `src/config.rs` and pure search functions in `src/search.rs` provide the extension points.
 
 RustyFiles launch flags `--theme` and `--lang` are accepted. The UI is English. `--quit-with PID` follows the lifetime of a host process. Host preferences are read from `RUSTYFILES_CONFIG_DIR` or `%APPDATA%\rustyfiles`. RustyNotes does not edit the host's settings, add-on manifest or file associations.
 
@@ -100,10 +123,14 @@ cargo build --locked --release
 .\scripts\package.ps1
 ```
 
+For a local rebuild while RustyNotes is running, use `.\scripts\rebuild.ps1`. It builds a staged executable first, then requests a safe restart. A temporary `restart.toml` in the active profile holds any unsaved standalone text until the new process restores it. If the original file changed, the draft opens as an untitled document.
+
 The optional smoke test needs an interactive desktop. It runs the release executable in a temporary profile, exercises single-instance commands and reports launch-to-file latency, working set and idle CPU time. These measurements include the test harness and vary by machine.
 
 The package script checks the PE architecture and compares the archived executable to the build. It creates `dist\rustynotes-0.1.0-x64.zip`, its SHA-256 file and `SHA256SUMS.txt`. Pass `-Repository owner/repository` only when the intended GitHub location is known to generate a draft community entry. Merge per-architecture `files` objects if distributing both architectures. The release workflow builds Windows x64 and ARM64 artifacts without publishing a release. See [DESIGN.md](DESIGN.md) for the architecture and reference implementations.
 
+The Windows icon uses the two SVGs in `assets`. Run `cargo run --locked --example make_icon` after changing the artwork to regenerate the multi-size ICO and catalog PNG.
+
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE) and [icon credits](NOTICE.txt).

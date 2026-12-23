@@ -71,6 +71,9 @@ impl Palette {
 
 fn icon(name: &str) -> Svg {
     let path = match name {
+        "open" => {
+            "M3 17V6Q3 4 5 4H10L13 7H19Q21 7 21 9V10M3 19L6 11H22L19 19Q19 20 17 20H5Q3 20 3 19Z"
+        }
         "sidebar" => "M5 4H19Q21 4 21 6V18Q21 20 19 20H5Q3 20 3 18V6Q3 4 5 4ZM9 4V20",
         "new" => {
             "M12 5H5Q3 5 3 7V19Q3 21 5 21H17Q19 21 19 19V12M10 14L11 10L19 2L22 5L14 13ZM17 4L20 7"
@@ -180,7 +183,14 @@ impl Notes {
             .on_click(cx.listener(move |s, _, _, cx| s.run(cmd, cx)))
     }
     fn header(&self, p: Palette, cx: &Context<Self>) -> Div {
-        let name = self.current().map_or("Untitled", |n| &n.title);
+        let name = self.current().map_or(
+            if self.untitled {
+                "Untitled.txt"
+            } else {
+                "Untitled"
+            },
+            |n| &n.title,
+        );
         div()
             .h(px(48.))
             .px(px(12.))
@@ -190,12 +200,7 @@ impl Notes {
             .flex_shrink_0()
             .child(self.button("sidebar", Cmd::Sidebar, self.session.sidebar, p, cx))
             .child(self.button("new", Cmd::New, false, p, cx))
-            .child(
-                div()
-                    .w(px(33.))
-                    .h_full()
-                    .window_control_area(WindowControlArea::Drag),
-            )
+            .child(self.button("open", Cmd::OpenFile, false, p, cx))
             .child(
                 div()
                     .h_full()
@@ -214,7 +219,9 @@ impl Notes {
                     .hover(move |d| d.bg(p.hover))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(name.to_owned())
-                    .on_click(cx.listener(|s, _, _, cx| s.run(Cmd::Rename, cx))),
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.run(if s.manual() { Cmd::SaveAs } else { Cmd::Rename }, cx)
+                    })),
             )
             .child(
                 div()
@@ -224,7 +231,7 @@ impl Notes {
             )
             .child(self.button("pin", Cmd::Pin, self.session.pinned, p, cx))
             .child(self.button("menu", Cmd::Palette, false, p, cx))
-            .child(self.button("close", Cmd::Hide, false, p, cx))
+            .child(self.button("close", Cmd::Close, false, p, cx))
     }
     fn editor(&mut self, body: bool, p: Palette, w: &Window, cx: &Context<Self>) -> Div {
         let active = if body { self.mode == Mode::Write } else { true };
@@ -234,7 +241,8 @@ impl Notes {
         } else {
             match self.mode {
                 Mode::Search => "Search notes",
-                Mode::Rename => "Note name",
+                Mode::Rename => "Filename",
+                Mode::Find => "Find text",
                 _ => "Type a command…",
             }
         };
@@ -247,9 +255,14 @@ impl Notes {
         if text.ends_with('\n') {
             text.push(' ')
         }
-        let spans = if body { markdown::spans(&text) } else { vec![] };
+        let spans = if body && self.markdown() {
+            markdown::spans(&text)
+        } else {
+            vec![]
+        };
         let selection = if active { b.selection() } else { 0..0 };
-        let show_caret = active && selection.is_empty() && w.is_window_active();
+        let show_caret =
+            active && !self.sidebar_focused && selection.is_empty() && w.is_window_active();
         let styled = styled(&text, &spans, selection, p);
         let layout = styled.layout().clone();
         let pos = b.head;
@@ -382,6 +395,9 @@ impl Notes {
                                 .h(px(60.))
                                 .cursor_pointer()
                                 .when(chosen, |d| d.bg(p.selected))
+                                .when(chosen && app.sidebar_focused, |d| {
+                                    d.border_1().border_color(p.accent)
+                                })
                                 .hover(move |d| d.bg(p.hover))
                                 .child(
                                     div()
@@ -395,7 +411,12 @@ impl Notes {
                                         .text_size(px(12.))
                                         .truncate()
                                         .text_color(p.muted)
-                                        .child(if note.preview.is_empty() {
+                                        .child(if note.external {
+                                            note.path
+                                                .parent()
+                                                .map(|p| p.display().to_string())
+                                                .unwrap_or_default()
+                                        } else if note.preview.is_empty() {
                                             "Empty note".to_string()
                                         } else {
                                             note.preview.clone()
@@ -403,9 +424,16 @@ impl Notes {
                                 )
                                 .on_click({
                                     let this = entity.clone();
+                                    let path = note.path.clone();
                                     move |_, _, cx| {
                                         this.update(cx, |s, cx| {
-                                            s.queue(Action::Open(s.notes[index].title.clone()), cx)
+                                            s.queue(
+                                                Action::Select(
+                                                    path.clone(),
+                                                    SelectionSource::Sidebar,
+                                                ),
+                                                cx,
+                                            )
                                         })
                                     }
                                 }),
@@ -496,21 +524,34 @@ impl Notes {
             card = card.child(list)
         } else {
             let delete = self.mode == Mode::Delete;
+            let confirm = self.mode == Mode::Confirm;
+            let find = self.mode == Mode::Find;
             card = card.p(px(18.)).gap(px(14.)).child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(16.))
-                    .child(if delete {
+                    .child(if confirm {
+                        "Save changes before continuing?"
+                    } else if find {
+                        "Find in document"
+                    } else if delete {
                         "Move note to trash?"
                     } else {
                         "Name your note"
                     }),
             );
-            if delete {
+            if confirm {
+                card = card.child(div().text_color(p.muted).truncate().child(
+                    self.current().map_or_else(
+                        || "Untitled.txt".to_owned(),
+                        |n| n.path.display().to_string(),
+                    ),
+                ))
+            } else if delete {
                 card = card.child(
                     div()
                         .text_color(p.muted)
-                        .child("You can recover the Markdown file from the .trash folder."),
+                        .child("You can recover the file from the .trash folder."),
                 )
             } else {
                 card = card.child(
@@ -527,6 +568,18 @@ impl Notes {
                     .justify_end()
                     .items_center()
                     .gap(px(10.))
+                    .when(confirm, |d| {
+                        d.child(
+                            div()
+                                .id("discard")
+                                .px(px(8.))
+                                .py(px(7.))
+                                .text_color(p.danger)
+                                .cursor_pointer()
+                                .child("Discard")
+                                .on_click(cx.listener(|s, _, _, cx| s.discard(cx))),
+                        )
+                    })
                     .child(
                         div()
                             .id("cancel")
@@ -535,7 +588,7 @@ impl Notes {
                             .cursor_pointer()
                             .child("Cancel")
                             .on_click(cx.listener(|s, _, _, cx| {
-                                s.mode(Mode::Write, "");
+                                s.cancel();
                                 cx.notify()
                             })),
                     )
@@ -548,7 +601,13 @@ impl Notes {
                             .py(px(7.))
                             .cursor_pointer()
                             .text_color(if delete { p.danger } else { p.accent })
-                            .child(if delete { "Delete" } else { "Save" })
+                            .child(if delete {
+                                "Delete"
+                            } else if find {
+                                "Find next"
+                            } else {
+                                "Save"
+                            })
                             .on_click(cx.listener(|s, _, _, cx| {
                                 s.accept(cx);
                                 cx.notify()
@@ -570,7 +629,7 @@ impl Notes {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|s, _, _, cx| {
-                    s.mode(Mode::Write, "");
+                    s.cancel();
                     cx.notify()
                 }),
             );
@@ -589,6 +648,27 @@ impl Notes {
 }
 impl Render for Notes {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let name = self.current().map_or_else(
+            || {
+                if self.untitled {
+                    "Untitled.txt".into()
+                } else {
+                    "Untitled".into()
+                }
+            },
+            |n| {
+                if n.external {
+                    n.path.display().to_string()
+                } else {
+                    n.title.clone()
+                }
+            },
+        );
+        let title = format!("{}{} — RustyNotes", if self.dirty { "*" } else { "" }, name);
+        if title != self.caption {
+            w.set_window_title(&title);
+            self.caption = title
+        }
         let p = Palette::new(self, w);
         let mut root = div()
             .id("rustynotes")
@@ -602,6 +682,7 @@ impl Render for Notes {
             .text_size(px(13.))
             .text_color(p.text)
             .track_focus(&self.focus)
+            .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| s.open_paths(paths.paths(), cx)))
             .on_key_down(cx.listener(Self::key))
             .on_mouse_move(cx.listener(Self::drag))
             .on_mouse_up(
@@ -629,7 +710,7 @@ impl Render for Notes {
                 MouseButton::Left,
                 cx.listener(|s, e, w, cx| {
                     if s.mode == Mode::Search {
-                        s.mode(Mode::Write, "");
+                        s.cancel();
                         cx.notify()
                     } else if s.mode == Mode::Write && !s.dragging {
                         s.mouse(e, w, cx)
@@ -642,6 +723,8 @@ impl Render for Notes {
             "Saving…"
         } else if self.dirty {
             "Unsaved"
+        } else if self.untitled {
+            "New file"
         } else if self.active.is_none() {
             "New note"
         } else {
@@ -678,7 +761,14 @@ impl Render for Notes {
                         .when(label == "Saved", |d| {
                             d.child(icon("check").size(px(14.)).text_color(p.muted))
                         })
-                        .child(label),
+                        .child(label)
+                        .when(
+                            self.current().is_some() && w.viewport_size().width >= px(450.),
+                            |d| {
+                                let f = self.current().unwrap().format;
+                                d.child(format!("  ·  {}  ·  {}", f.label(), f.newline()))
+                            },
+                        ),
                 )
                 .child(
                     div()
@@ -701,7 +791,10 @@ impl Render for Notes {
                 )
         }
         root = root.child(main.child(editor)).child(footer);
-        if matches!(self.mode, Mode::Palette | Mode::Rename | Mode::Delete) {
+        if matches!(
+            self.mode,
+            Mode::Palette | Mode::Rename | Mode::Delete | Mode::Confirm | Mode::Find
+        ) {
             root = root.child(self.dialog(p, w, cx))
         }
         root

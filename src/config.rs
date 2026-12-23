@@ -19,6 +19,7 @@ pub enum Theme {
 #[serde(default)]
 pub struct Settings {
     pub notes_dir: PathBuf,
+    pub default_extension: String,
     pub hotkey: String,
     pub theme: Theme,
     pub mica: bool,
@@ -28,6 +29,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             notes_dir: "Notes".into(),
+            default_extension: "txt".into(),
             hotkey: "Ctrl+Alt+N".into(),
             theme: Theme::Auto,
             mica: true,
@@ -93,7 +95,15 @@ pub fn load(home: &Path) -> Result<(Settings, Session), String> {
     if settings.notes_dir.as_os_str().is_empty() {
         return Err("Specify a notes_dir in settings.toml".into());
     }
-    settings.notes_dir = home.join(settings.notes_dir);
+    settings.notes_dir =
+        std::path::absolute(home.join(settings.notes_dir)).map_err(|e| e.to_string())?;
+    settings.default_extension = settings
+        .default_extension
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    if !matches!(settings.default_extension.as_str(), "md" | "txt") {
+        return Err("default_extension must be md or txt".into());
+    }
     let session = fs::read_to_string(home.join("session.toml"))
         .ok()
         .and_then(|s| toml::from_str(&s).ok())
@@ -163,9 +173,11 @@ pub enum Request {
     Show,
     Toggle,
     Create(String),
-    Open(String),
+    Open(String, PathBuf),
+    Files(Vec<PathBuf>),
     Search(String),
     Quit,
+    Restart(u32),
     Uninstall,
     Resident,
     Preferences,
@@ -179,6 +191,10 @@ pub struct Launch {
 }
 
 pub fn parse(args: Vec<String>) -> Result<Launch, String> {
+    parse_at(args, &env::current_dir().map_err(|e| e.to_string())?)
+}
+
+pub fn parse_at(args: Vec<String>, cwd: &Path) -> Result<Launch, String> {
     let mut launch = Launch::default();
     let mut args = args
         .into_iter()
@@ -224,13 +240,32 @@ pub fn parse(args: Vec<String>) -> Result<Launch, String> {
             "--create" | "create" => {
                 Request::Create(args.next_if(|s| !s.starts_with("--")).unwrap_or_default())
             }
-            "--open" | "open" => Request::Open(required(args.next())?),
+            "--open" | "open" => {
+                let name = required(args.next())?;
+                if name.contains(['/', '\\', ':']) {
+                    Request::Files(vec![cwd.join(name)])
+                } else {
+                    Request::Open(name, cwd.to_owned())
+                }
+            }
             "--search" | "search" => Request::Search(required(args.next())?),
             "--toggle" => Request::Toggle,
             "--quit" => Request::Quit,
+            "--prepare-restart" => Request::Restart(
+                required(args.next())?
+                    .parse()
+                    .map_err(|_| "Invalid process ID")?,
+            ),
             "--uninstall" => Request::Uninstall,
             "--resident" => Request::Resident,
             "--settings" => Request::Preferences,
+            _ if !arg.starts_with('-') => {
+                let mut paths = vec![cwd.join(arg)];
+                while let Some(p) = args.next_if(|v| !v.starts_with('-')) {
+                    paths.push(cwd.join(p))
+                }
+                Request::Files(paths)
+            }
             _ => return Err(format!("Unknown option {arg}")),
         };
         if action.replace(cmd).is_some() {
@@ -245,6 +280,34 @@ pub fn parse(args: Vec<String>) -> Result<Launch, String> {
 mod tests {
     use super::*;
     #[test]
+    fn new_notes_default_to_txt_unless_configured() {
+        let legacy: Settings = toml::from_str("notes_dir = 'Notes'").unwrap();
+        let markdown: Settings = toml::from_str("default_extension = 'md'").unwrap();
+        assert_eq!(Settings::default().default_extension, "txt");
+        assert_eq!(legacy.default_extension, "txt");
+        assert_eq!(markdown.default_extension, "md");
+        assert_eq!(
+            crate::store::filename("Plan.md", &legacy.default_extension),
+            "Plan.md"
+        );
+    }
+
+    #[test]
+    fn open_with_uses_callers_directory() {
+        let cwd = Path::new(r"C:\work");
+        let args = vec!["one.txt".into(), "café.log".into()];
+        assert_eq!(
+            parse_at(args, cwd).unwrap().request,
+            Request::Files(vec![cwd.join("one.txt"), cwd.join("café.log")])
+        );
+        assert_eq!(
+            parse_at(vec!["--open".into(), r"data\a.csv".into()], cwd)
+                .unwrap()
+                .request,
+            Request::Files(vec![cwd.join(r"data\a.csv")])
+        );
+    }
+    #[test]
     fn host_and_cli() {
         let l = parse(
             ["--theme", "black", "--open", "Daily log", "--lang", "en-US"]
@@ -253,7 +316,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(l.theme, Some(Theme::Black));
-        assert_eq!(l.request, Request::Open("Daily log".into()));
+        assert_eq!(
+            l.request,
+            Request::Open("Daily log".into(), env::current_dir().unwrap())
+        );
         assert!(parse(vec!["--search".into()]).is_err());
     }
 }
