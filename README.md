@@ -8,13 +8,13 @@ RustyNotes is an independent community add-on for [RustyFiles](https://github.co
 
 ## Install
 
-1. Use `rustynotes-0.1.0-x64.zip` on a Windows 11 x64 machine. Compare its SHA-256 with the accompanying `.zip.sha256` from a trusted source.
+1. Use `rustynotes-0.1.1-x64.zip` on a Windows 11 x64 machine. Compare its SHA-256 with the accompanying `.zip.sha256` from a trusted source.
 2. Extract the archive to a permanent folder and run `rustynotes.exe`. The local build is unsigned.
 3. Start typing. An empty workspace creates a file on the first edit. Click the title to rename it. Click the leftmost icon to show the note list.
 4. The close button closes a standalone file or hides the library. Use the tray icon or launch the executable again to bring it back. To exit, use **Ctrl+Q** or **Quit** in the tray menu.
 
 ```powershell
-$zip = 'rustynotes-0.1.0-x64.zip'
+$zip = 'rustynotes-0.1.1-x64.zip'
 if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne ((Get-Content "$zip.sha256" -Raw) -split '\s+')[0]) {
     throw 'Checksum mismatch'
 }
@@ -22,7 +22,9 @@ Expand-Archive $zip -DestinationPath .\RustyNotes
 .\RustyNotes\rustynotes.exe
 ```
 
-Before moving or removing a standalone installation, run `rustynotes.exe --uninstall` to clear its optional startup entry and request a clean shutdown. Notes and preferences are retained. The source checkout does not register RustyNotes in the RustyFiles catalog.
+To update a standalone copy, quit RustyNotes with **Ctrl+Q**, extract the new ZIP and start the new executable. For a versioned RustyFiles installation, opening the newer version requests a clean handoff from the older version in the same add-on folder. If the handoff fails, check the previous window before retrying. The source checkout does not register RustyNotes in the RustyFiles catalog.
+
+Before removing a standalone installation, run `rustynotes.exe --uninstall` and wait for a successful exit. This clears the installation's optional startup entry and keeps notes and preferences. Unsaved text is stored in the profile's `restart.toml` for recovery on the next launch. Save or discard sensitive drafts yourself before removal if you do not want them retained.
 
 ## Open and save text files
 
@@ -30,7 +32,7 @@ Use the folder button, **Ctrl+O**, drag and drop, or File Explorer's **Open with
 
 Open and Save As use the registered Windows file dialogs. When RustyFiles handles these dialogs, its picker can forward requests to the running desktop session. RustyNotes reads `RUSTYFILES_CONFIG_DIR` for appearance, then clears it together with `RUSTYFILES_INSTANCE` and `RUSTYFILES_MULTI_INSTANCE` in its own process so test profiles stay out of the picker. Use `RUSTYNOTES_HOME` to isolate notes during testing.
 
-- **Standalone files** stay at their original paths. Use **Ctrl+S** to write changes. Switching files, closing, reloading or quitting prompts you to save, discard or cancel. Esc hides the window and keeps pending edits in memory. Standalone paths are not restored on restart.
+- **Standalone files** stay at their original paths. Use **Ctrl+S** to write changes. Switching files, closing, reloading or quitting prompts you to save, discard or cancel. Esc hides the window and keeps pending edits in memory. Ordinary launches do not reopen standalone files. A clean update or rebuild restores them along with any pending draft.
 - **Library notes** are saved automatically. Use **Ctrl+N** for a new note. New notes default to plain text. Set `default_extension = "md"` to start them as Markdown. F2 can change a note's extension.
 - **New text files** start with **Ctrl+Shift+N**. Saving opens the Windows Save As dialog. Use **Ctrl+Shift+S** to write a UTF-8 copy of a document under a different name. Saving a recognized type directly in the library makes it an autosaved note.
 
@@ -127,7 +129,13 @@ For a local rebuild while RustyNotes is running, use `.\scripts\rebuild.ps1`. It
 
 The optional smoke test needs an interactive desktop. It runs the release executable in a temporary profile, exercises single-instance commands and reports launch-to-file latency, working set and idle CPU time. These measurements include the test harness and vary by machine.
 
-The package script checks the PE architecture and compares the archived executable to the build. It creates `dist\rustynotes-0.1.0-x64.zip`, its SHA-256 file and `SHA256SUMS.txt`. Pass `-Repository owner/repository` only when the intended GitHub location is known to generate a draft community entry. Merge per-architecture `files` objects if distributing both architectures. The release workflow builds Windows x64 and ARM64 artifacts without publishing a release. See [DESIGN.md](DESIGN.md) for the architecture and reference implementations.
+The package script checks the Windows version metadata and PE architecture, then compares the archived executable to the build. It creates `dist\rustynotes-0.1.1-x64.zip`, its SHA-256 file and `SHA256SUMS.txt`. Pass `-Repository owner/repository` to generate a draft catalog entry for the selected architecture. See [DESIGN.md](DESIGN.md) for the architecture and reference implementations.
+
+## Publishing a release
+
+The [Windows release workflow](.github/workflows/release.yml) follows the [RustyGroups release process](https://github.com/k1rkman/rustygroups/blob/main/.github/workflows/release.yml). A manual run builds downloadable artifacts only. Pushing a tag such as `v0.1.1` that matches `Cargo.toml` triggers publication after the x64 tests and both Windows builds succeed.
+
+GitHub Actions verifies the size and SHA-256 of each ZIP and publishes the x64 and ARM64 archives, checksums, icon and combined `addons-entry.json` in a single release. Use that release's JSON for the RustyFiles catalog. Locally packaged ZIPs can have different hashes.
 
 The Windows icon uses the two SVGs in `assets`. Run `cargo run --locked --example make_icon` after changing the artwork to regenerate the multi-size ICO and catalog PNG.
 

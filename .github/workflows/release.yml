@@ -1,8 +1,8 @@
-name: Windows release artifacts
+name: Windows release
 on:
   workflow_dispatch:
   push:
-    tags: ['v*']
+    tags: ['v*.*.*']
 
 permissions:
   contents: read
@@ -36,3 +36,52 @@ jobs:
           name: rustynotes-${{ matrix.arch }}
           path: dist/*
           if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: rustynotes-*
+          path: packages
+      - name: Verify release files and combine catalog entries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $entry = $null
+          $checksums = foreach ($arch in 'x64', 'arm64') {
+            $dir = "packages/rustynotes-$arch"
+            $name = "rustynotes-$version-$arch.zip"
+            $zip = Get-Item -LiteralPath "$dir/$name"
+            $hash = (Get-FileHash -LiteralPath $zip.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $part = Get-Content -Raw -LiteralPath "$dir/addons-entry-$arch.json" | ConvertFrom-Json -AsHashtable
+            $file = $part.files[$arch]
+            $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:GITHUB_REF_NAME/$name"
+            if ($part.version -cne $version -or $file.url -cne $url -or $file.sha256 -cne $hash -or $file.size -ne $zip.Length) {
+              throw "Catalog data does not match $name"
+            }
+            if (!$entry) { $entry = $part }
+            $entry.files[$arch] = $file
+            "$hash  $name"
+          }
+          $checksums | Set-Content -Encoding ascii SHA256SUMS.txt
+          $entry | ConvertTo-Json -Depth 6 | Set-Content -Encoding utf8 addons-entry.json
+          Get-Content addons-entry.json
+      - name: Publish tagged Windows release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $assets = @('addons-entry.json', 'SHA256SUMS.txt', 'packages/rustynotes-x64/rustynotes-256.png')
+          foreach ($arch in 'x64', 'arm64') {
+            $zip = "packages/rustynotes-$arch/rustynotes-$version-$arch.zip"
+            $assets += $zip, "$zip.sha256"
+          }
+          gh release create $env:GITHUB_REF_NAME --verify-tag --title "RustyNotes $version" --notes "Built by GitHub Actions from $env:GITHUB_REF_NAME ($env:GITHUB_SHA)." @assets
+          if ($LASTEXITCODE -ne 0) { throw 'Release creation failed.' }

@@ -2,10 +2,13 @@
 use crate::config::{self, Launch, Request};
 use async_channel::Sender;
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     io,
-    os::windows::ffi::OsStrExt,
-    path::Path,
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    },
+    path::{Path, PathBuf},
     ptr::{null, null_mut},
     sync::OnceLock,
 };
@@ -75,10 +78,92 @@ unsafe extern "system" fn find(hwnd: HWND, param: LPARAM) -> i32 {
     }
     1
 }
+fn running_app(pid: u32) -> io::Result<(OwnedHandle, PathBuf)> {
+    unsafe {
+        let handle = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        );
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let process = OwnedHandle::from_raw_handle(handle);
+        let mut path = vec![0u16; 32768];
+        let mut len = path.len() as u32;
+        if QueryFullProcessImageNameW(handle, 0, path.as_mut_ptr(), &mut len) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((process, OsString::from_wide(&path[..len as usize]).into()))
+    }
+}
+
+fn addon_update<'a>(current: &'a Path, previous: &Path) -> Option<&'a Path> {
+    fn version(dir: &Path) -> Option<[u32; 3]> {
+        let mut parts = dir.file_name()?.to_str()?.split('.');
+        let numbers = [
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+        ];
+        parts.next().is_none().then_some(numbers)
+    }
+    let exe = OsStr::new("rustynotes.exe");
+    let dir = current.parent()?;
+    let root = dir.parent()?;
+    if !current.file_name()?.eq_ignore_ascii_case(exe)
+        || !previous.file_name()?.eq_ignore_ascii_case(exe)
+        || !root
+            .file_name()?
+            .eq_ignore_ascii_case(OsStr::new("rustynotes"))
+        || !root
+            .as_os_str()
+            .eq_ignore_ascii_case(previous.parent()?.parent()?.as_os_str())
+    {
+        return None;
+    }
+    (dir.file_name()? == env!("CARGO_PKG_VERSION") && version(dir)? > version(previous.parent()?)?)
+        .then_some(root)
+}
+
+// A standalone copy outside this installation must never take over or close it.
+fn same_install(current: &Path, previous: &Path) -> bool {
+    if current
+        .as_os_str()
+        .eq_ignore_ascii_case(previous.as_os_str())
+    {
+        return true;
+    }
+    if current
+        .with_file_name("hypernotes.exe")
+        .as_os_str()
+        .eq_ignore_ascii_case(previous.as_os_str())
+        && current
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case(OsStr::new("rustynotes.exe")))
+    {
+        return true;
+    }
+    // RustyFiles unpacks versions side by side before switching installed.json.
+    // An abandoned or rolled-back update must not displace a working copy.
+    #[derive(serde::Deserialize)]
+    struct Installed {
+        version: String,
+        exe: String,
+    }
+    addon_update(current, previous)
+        .and_then(|root| std::fs::read(root.join("installed.json")).ok())
+        .and_then(|bytes| serde_json::from_slice::<Installed>(&bytes).ok())
+        .is_some_and(|app| {
+            app.version == env!("CARGO_PKG_VERSION")
+                && app.exe.eq_ignore_ascii_case("rustynotes.exe")
+        })
+}
+
 pub fn acquire(
     home: &Path,
     args: &[String],
-    restart: Option<u32>,
+    request: &Request,
 ) -> Result<Option<Instance>, String> {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hash = DefaultHasher::new();
@@ -90,7 +175,7 @@ pub fn acquire(
             return Err(io::Error::last_os_error().to_string());
         }
         let existing = GetLastError() == ERROR_ALREADY_EXISTS;
-        let instance = Instance(guard, wide(id));
+        let instance = Instance(guard, wide(&id));
         if !existing {
             return Ok(Some(instance));
         }
@@ -111,8 +196,40 @@ pub fn acquire(
         }
         let mut pid = 0;
         GetWindowThreadProcessId(ctx.window, &mut pid);
-        if restart.is_some_and(|expected| expected != pid) {
+        if matches!(request, Request::Restart(expected) if *expected != pid) {
             return Err("Another RustyNotes profile owns this window. Restart cancelled.".into());
+        }
+        let uninstall = *request == Request::Uninstall;
+        let mut restart = matches!(request, Request::Restart(_)).then_some(pid);
+        let mut takeover = None;
+        if !matches!(request, Request::Quit | Request::Restart(_)) {
+            let current = std::env::current_exe().map_err(|e| e.to_string())?;
+            if let Ok((process, path)) = running_app(pid) {
+                let same = same_install(&current, &path);
+                if uninstall && !same {
+                    return Ok(None);
+                }
+                if same
+                    && (uninstall || !current.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
+                {
+                    // Keep the profile mutex alive across the handoff. Only one
+                    // launcher may inherit it after the old window disappears.
+                    let lock =
+                        CreateMutexW(null(), 0, wide(format!("Local\\{id}-handoff")).as_ptr());
+                    if lock.is_null() {
+                        return Err(io::Error::last_os_error().to_string());
+                    }
+                    let in_progress = GetLastError() == ERROR_ALREADY_EXISTS;
+                    let lock = OwnedHandle::from_raw_handle(lock);
+                    if in_progress {
+                        return Err("RustyNotes is already restarting. Try again shortly.".into());
+                    }
+                    takeover = Some((process, lock));
+                    restart = Some(pid);
+                }
+            } else if uninstall {
+                return Err("Could not verify the running installation.".into());
+            }
         }
         AllowSetForegroundWindow(pid);
         let mut bytes = toml::to_string(&Wire {
@@ -124,6 +241,7 @@ pub fn acquire(
             },
             cwd: std::env::current_dir().map_err(|e| e.to_string())?,
             restart,
+            uninstall,
         })
         .map_err(|e| e.to_string())?
         .into_bytes();
@@ -146,6 +264,19 @@ pub fn acquire(
         {
             return Err("The running instance could not accept this command".into());
         }
+        if let Some((process, _lock)) = takeover {
+            let timeout = if uninstall { 3500 } else { 10000 };
+            let mut status = 0;
+            if WaitForSingleObject(process.as_raw_handle(), timeout) != WAIT_OBJECT_0
+                || GetExitCodeProcess(process.as_raw_handle(), &mut status) == 0
+                || status != 0
+            {
+                return Err("RustyNotes could not confirm a clean shutdown. Check the previous window and try again.".into());
+            }
+            if !uninstall {
+                return Ok(Some(instance));
+            }
+        }
         Ok(None)
     }
 }
@@ -155,6 +286,8 @@ struct Wire {
     #[serde(default)]
     cwd: std::path::PathBuf,
     restart: Option<u32>,
+    #[serde(default)]
+    uninstall: bool,
 }
 fn dispatch(request: Request) {
     if let Some(tx) = EVENTS.get() {
@@ -247,7 +380,11 @@ unsafe extern "system" fn subclass(
                         if pid != std::process::id() || l.request != Request::Quit {
                             return 0;
                         }
-                        l.request = Request::Restart(pid);
+                        l.request = if wire.uninstall {
+                            Request::Uninstall
+                        } else {
+                            Request::Restart(pid)
+                        };
                     }
                     return tx.try_send(l).is_ok() as isize;
                 }
@@ -426,8 +563,49 @@ pub fn watch_owner(pid: u32) {
     });
 }
 
-pub fn startup(home: &Path, enabled: bool) -> io::Result<()> {
-    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+/// Keep a startup entry that belongs to another installation of the app.
+pub fn remove_startup(home: &Path) -> io::Result<bool> {
+    let mut value = vec![0u16; 32768];
+    let mut size = (value.len() * 2) as u32;
+    let code = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            wide(RUN_KEY).as_ptr(),
+            wide(config::profile_name(home)).as_ptr(),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            value.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    match code {
+        ERROR_FILE_NOT_FOUND => return Ok(true),
+        ERROR_SUCCESS => {}
+        _ => return Err(io::Error::from_raw_os_error(code as i32)),
+    }
+    let command = String::from_utf16_lossy(&value[..size as usize / 2]);
+    let Some(path) = command
+        .trim_end_matches('\0')
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix("\" --resident"))
+    else {
+        return Ok(false);
+    };
+    if !same_install(&std::env::current_exe()?, Path::new(path)) {
+        return Ok(false);
+    }
+    set_startup(home, false)?;
+    Ok(true)
+}
+
+pub fn enable_startup(home: &Path) -> io::Result<()> {
+    set_startup(home, true)
+}
+
+fn set_startup(home: &Path, enabled: bool) -> io::Result<()> {
+    let key = wide(RUN_KEY);
     let name = wide(config::profile_name(home));
     let code = unsafe {
         if enabled {
@@ -453,6 +631,29 @@ pub fn startup(home: &Path, enabled: bool) -> io::Result<()> {
         Err(io::Error::from_raw_os_error(code as i32))
     }
 }
+#[test]
+fn handoff_requires_an_older_sibling_version() {
+    let root = Path::new(r"C:\addons\rustynotes");
+    let current = root.join(env!("CARGO_PKG_VERSION")).join("rustynotes.exe");
+    assert_eq!(
+        addon_update(&current, &root.join(r"0.0.9\rustynotes.exe")),
+        Some(root)
+    );
+    for other in [
+        r"C:\addons\rustynotes\99.0.0\rustynotes.exe",
+        r"C:\addons\rustynotes\0.0.9\other.exe",
+        r"C:\addons\rustynotes\local\rustynotes.exe",
+        r"D:\addons\rustynotes\0.0.9\rustynotes.exe",
+    ] {
+        assert_eq!(addon_update(&current, Path::new(other)), None);
+    }
+    assert!(same_install(&current, &current));
+    assert!(same_install(
+        &current,
+        &current.with_file_name("hypernotes.exe")
+    ));
+}
+
 #[test]
 fn picker_inherits_default_session() {
     // Exercise environment changes in a child so other tests keep their settings.

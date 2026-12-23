@@ -15,7 +15,9 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 fn main() {
     if let Err(e) = start() {
-        windows::message(&e);
+        if !std::env::args().skip(1).any(|arg| arg == "--uninstall") {
+            windows::message(&e);
+        }
         std::process::exit(1)
     }
 }
@@ -23,41 +25,43 @@ fn main() {
 fn start() -> Result<(), String> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        windows::message(
-            "RustyNotes 0.1.0\n\nrustynotes.exe [file ...]\n--create [filename]\n--open <title or path>\n--search <text>\n--settings\n--toggle\n--resident\n--quit",
-        );
+        windows::message(concat!(
+            "RustyNotes ",
+            env!("CARGO_PKG_VERSION"),
+            "\n\nrustynotes.exe [file ...]\n--create [filename]\n--open <title or path>\n--search <text>\n--settings\n--toggle\n--resident\n--quit"
+        ));
         return Ok(());
     }
     let launch = config::parse(args.clone())?;
     let home = config::home()?;
     let isolated = std::env::var_os("RUSTYNOTES_HOME").is_some();
     let marker = home.join(".startup");
-    if launch.request == Request::Uninstall && !isolated && marker.is_file() {
-        windows::startup(&home, false).map_err(|e| e.to_string())?;
-        let _ = std::fs::remove_file(&marker);
-    }
-    let restart = if let Request::Restart(pid) = launch.request {
-        Some(pid)
-    } else {
-        None
+    let instance = windows::acquire(&home, &args, &launch.request);
+    let clear_startup = || -> std::io::Result<()> {
+        if !isolated && marker.is_file() && windows::remove_startup(&home)? {
+            std::fs::remove_file(&marker)?;
+        }
+        Ok(())
     };
-    let Some(instance) = windows::acquire(&home, &args, restart)? else {
+    if launch.request == Request::Uninstall {
+        clear_startup().map_err(|e| e.to_string())?;
+        return instance.map(|_| ());
+    }
+    let Some(instance) = instance? else {
         return Ok(());
     };
-    if restart.is_some() {
+    if matches!(launch.request, Request::Restart(_)) {
         return Err("The requested RustyNotes profile is not running.".into());
     }
-    if matches!(launch.request, Request::Quit | Request::Uninstall) {
+    if launch.request == Request::Quit {
         return Ok(());
     }
     let (settings, session) = config::load(&home)?;
-    if !isolated && (settings.startup || marker.is_file()) {
-        windows::startup(&home, settings.startup).map_err(|e| e.to_string())?;
-        if settings.startup {
-            std::fs::write(&marker, []).map_err(|e| e.to_string())?
-        } else {
-            let _ = std::fs::remove_file(&marker);
-        }
+    if !isolated && settings.startup {
+        windows::enable_startup(&home).map_err(|e| e.to_string())?;
+        std::fs::write(&marker, []).map_err(|e| e.to_string())?
+    } else {
+        clear_startup().map_err(|e| e.to_string())?;
     }
     let look = config::rusty_look();
     windows::use_default_picker_session();

@@ -1,1 +1,27 @@
 1 ICON "assets/rustynotes.ico"
+
+#define STRINGIFY_INNER(x) #x
+#define STRINGIFY(x) STRINGIFY_INNER(x)
+
+1 VERSIONINFO
+FILEVERSION APP_VERSION_NUM
+PRODUCTVERSION APP_VERSION_NUM
+FILEOS 0x40004
+FILETYPE 1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "RustyNotes"
+            VALUE "FileVersion", STRINGIFY(APP_VERSION)
+            VALUE "OriginalFilename", "rustynotes.exe"
+            VALUE "ProductName", "RustyNotes"
+            VALUE "ProductVersion", STRINGIFY(APP_VERSION)
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

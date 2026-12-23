@@ -95,7 +95,7 @@ enum Action {
     Duplicate,
     Rename(String),
     Trash,
-    Restart,
+    Restart { uninstall: bool },
     Quit,
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -275,6 +275,9 @@ impl Notes {
         app
     }
     fn launch(&mut self, l: Launch, initial: bool, cx: &mut Context<Self>) {
+        if self.busy == Busy::Stopping {
+            return;
+        }
         if let Some(pid) = l.owner {
             windows::watch_owner(pid)
         }
@@ -304,8 +307,23 @@ impl Notes {
             Request::Search(q) if self.mode != Mode::Confirm => self.mode(Mode::Search, &q),
             Request::Search(_) => {}
             Request::Preferences => self.run(Cmd::Settings, cx),
-            Request::Restart(pid) if pid == std::process::id() => self.queue(Action::Restart, cx),
-            Request::Quit | Request::Uninstall => self.queue(Action::Quit, cx),
+            Request::Restart(pid) if pid != std::process::id() => return,
+            Request::Restart(_) | Request::Uninstall => {
+                // A pending navigation or Save As dialog must not block recovery.
+                // Let any in-flight storage operation finish first.
+                self.pending.clear();
+                self.mode(Mode::Write, "");
+                if self.busy == Busy::Dialog {
+                    self.busy = Busy::Ready;
+                }
+                self.queue(
+                    Action::Restart {
+                        uninstall: l.request == Request::Uninstall,
+                    },
+                    cx,
+                )
+            }
+            Request::Quit => self.queue(Action::Quit, cx),
             _ => {}
         }
         cx.notify();
@@ -398,11 +416,17 @@ impl Notes {
                 self.save_as(cx);
                 return;
             }
-            if matches!(self.pending.front(), Some(Action::Restart))
-                && (!self.dirty || self.manual())
+            if let Some(&Action::Restart { uninstall }) = self.pending.front()
+                && (!self.dirty || self.manual() || self.save_failed)
             {
                 self.pending.pop_front();
-                self.prepare_restart();
+                if uninstall && !self.dirty {
+                    self.persist();
+                    self.busy = Busy::Stopping;
+                    self.send(Job::Stop);
+                } else {
+                    self.prepare_restart(uninstall);
+                }
                 return;
             }
             if self.dirty
@@ -419,7 +443,7 @@ impl Notes {
                 return;
             }
             let job = match self.pending.pop_front().unwrap() {
-                Action::SaveAs | Action::Restart => unreachable!(),
+                Action::SaveAs | Action::Restart { .. } => unreachable!(),
                 Action::NewText => {
                     self.select(None);
                     self.untitled = true;
@@ -611,6 +635,11 @@ impl Notes {
             }
             Reply::StateError(e) => self.error = Some(format!("Window state: {e}")),
             Reply::Failed(e) => {
+                if let Some(&Action::Restart { uninstall }) = self.pending.front() {
+                    self.pending.clear();
+                    self.prepare_restart(uninstall);
+                    return;
+                }
                 self.pending.clear();
                 self.error = Some(e);
                 self.native.show(true);

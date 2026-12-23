@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.1
+
+- Build and publish Windows x64 and ARM64 packages, checksums and a combined RustyFiles catalog entry from version tags in GitHub Actions.
+- On launch, a newer RustyFiles add-on build takes over from the previous version in the same installation. Standalone copies in other folders stay separate.
+- Preserve unsaved text during updates and removal, even when a save prompt is open. If a library save fails, recover the edits in an untitled document.
+- Leave other installations' startup entries intact on removal.
+- Mark unsaved manual edits in the title bar, keep sidebar selection steady and show the note name before deletion.
+- Show the build version in Windows file properties and reject mismatched executables during packaging.
+
 ## 0.1.0
 
 - New notes default to TXT. Select a library note in the sidebar and press Delete to move it to local trash.

@@ -401,10 +401,10 @@ pub fn worker(
                     Ok(()) => continue,
                     Err(e) => Reply::StateError(e.to_string()),
                 },
-                Job::Restart(session, snapshot) => match persist(session)
-                    .and_then(|_| snapshot.save(&home))
-                {
+                Job::Restart(session, snapshot) => match snapshot.save(&home) {
                     Ok(()) => {
+                        // Window geometry is secondary to recovering the user's work.
+                        let _ = persist(session);
                         let _ = out.send_blocking(Reply::Stopped);
                         break;
                     }

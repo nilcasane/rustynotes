@@ -8,11 +8,14 @@ $ErrorActionPreference = 'Stop'
 Push-Location (Split-Path $PSScriptRoot -Parent)
 try {
     $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
-    if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+    if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version") {
         throw 'Tag and Cargo.toml do not match.'
     }
     $file = Get-Item -LiteralPath $Executable
     if ($file.Name -cne 'rustynotes.exe') { throw 'Expected rustynotes.exe' }
+    if ($file.VersionInfo.ProductVersion -cne $version) {
+        throw "Expected RustyNotes $version. Rebuild the executable before packaging."
+    }
     $reader = [IO.BinaryReader]::new($file.OpenRead())
     try {
         $reader.BaseStream.Position = 0x3c
@@ -44,6 +47,7 @@ try {
         Sort-Object Name | Get-Content | Set-Content -Encoding ascii (Join-Path $output.FullName SHA256SUMS.txt)
     if ($Repository) {
         $url = "https://github.com/$Repository"
+        Copy-Item -LiteralPath 'assets/rustynotes-256.png' -Destination $output.FullName -Force
         $entry = [ordered]@{
             id = 'rustynotes'
             name = 'RustyNotes'
@@ -52,7 +56,7 @@ try {
             by = 'community'
             author = $Repository.Split('/')[0]
             source = $url
-            icon = "https://raw.githubusercontent.com/$Repository/main/assets/rustynotes-256.png"
+            icon = "$url/releases/download/v$version/rustynotes-256.png"
             files = @{ $Arch = @{url = "$url/releases/download/v$version/$name"; sha256 = $hash; size = $size} }
             uninstall = '--uninstall'
             summary = 'A floating text editor and Markdown notes with instant search.'

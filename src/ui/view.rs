@@ -214,11 +214,22 @@ impl Notes {
                     .px(px(10.))
                     .py(px(5.))
                     .rounded(px(7.))
-                    .truncate()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
                     .cursor_pointer()
                     .hover(move |d| d.bg(p.hover))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(name.to_owned())
+                    .when(self.dirty && (self.manual() || self.save_failed), |d| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(p.accent),
+                        )
+                    })
+                    .child(div().min_w_0().truncate().child(name.to_owned()))
                     .on_click(cx.listener(|s, _, _, cx| {
                         s.run(if s.manual() { Cmd::SaveAs } else { Cmd::Rename }, cx)
                     })),
@@ -391,14 +402,14 @@ impl Notes {
                             div()
                                 .id(("note", i))
                                 .rounded(px(9.))
-                                .p(px(10.))
+                                .p(px(9.))
+                                .border_1()
+                                .border_color(p.accent.opacity(0.))
                                 .h(px(60.))
                                 .cursor_pointer()
                                 .when(chosen, |d| d.bg(p.selected))
-                                .when(chosen && app.sidebar_focused, |d| {
-                                    d.border_1().border_color(p.accent)
-                                })
-                                .hover(move |d| d.bg(p.hover))
+                                .when(chosen && app.sidebar_focused, |d| d.border_color(p.accent))
+                                .when(!chosen, |d| d.hover(move |d| d.bg(p.hover)))
                                 .child(
                                     div()
                                         .truncate()
@@ -548,11 +559,17 @@ impl Notes {
                     ),
                 ))
             } else if delete {
-                card = card.child(
-                    div()
-                        .text_color(p.muted)
-                        .child("You can recover the file from the .trash folder."),
-                )
+                card = card
+                    .child(
+                        div()
+                            .truncate()
+                            .child(self.current().map_or_else(String::new, |n| n.title.clone())),
+                    )
+                    .child(
+                        div()
+                            .text_color(p.muted)
+                            .child("You can recover the file from the .trash folder."),
+                    )
             } else {
                 card = card.child(
                     div()

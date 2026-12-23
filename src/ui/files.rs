@@ -3,7 +3,7 @@ use crate::document::Format;
 use std::path::Path;
 
 impl Notes {
-    pub(super) fn prepare_restart(&mut self) {
+    pub(super) fn prepare_restart(&mut self, uninstall: bool) {
         self.state_timer = None;
         self.save_timer = None;
         self.busy = Busy::Stopping;
@@ -11,7 +11,11 @@ impl Notes {
             files: self
                 .notes
                 .iter()
-                .filter(|n| n.external)
+                .filter(|n| {
+                    n.external
+                        && (!uninstall
+                            || self.current().is_some_and(|active| active.path == n.path))
+                })
                 .map(|n| n.path.clone())
                 .collect(),
             active: self.current().map(|n| n.path.clone()),
@@ -123,6 +127,9 @@ impl Notes {
         cx.spawn(async move |this, cx| {
             let selection = response.await;
             let _ = this.update(cx, |s, cx| {
+                if s.busy != Busy::Dialog {
+                    return;
+                }
                 s.busy = Busy::Ready;
                 match selection {
                     Ok(Ok(Some(path))) => s.save_to(path, cx),

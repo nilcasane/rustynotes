@@ -1,5 +1,5 @@
-//! One-shot handoff between local release builds. Never write a manual edit to
-//! its source file just because the developer rebuilt the application.
+//! One-shot draft recovery across updates, local rebuilds and removal.
+//! Manual edits stay separate from the original file until the user saves.
 use crate::store::{self, Note, Store};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -60,7 +60,7 @@ impl Restart {
                 state.untitled = true;
                 state.active = None;
                 *warning = Some(
-                    "The original file changed. Your edits were recovered as a new document."
+                    "Could not safely restore the original. Your edits opened as a new document."
                         .into(),
                 );
             }
