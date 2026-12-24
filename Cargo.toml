@@ -1,6 +1,6 @@
 [package]
 name = "rustynotes"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "MIT"
 description = "Native text editor and Markdown notes for Windows 11 and RustyFiles"
@@ -11,7 +11,7 @@ gpui_platform = { git = "https://github.com/gelenmedya/rf-gpui", rev = "53f1ec86
 async-channel = "2"
 raw-window-handle = "0.6"
 rf-glass = { git = "https://github.com/gelenmedya/rustyfiles", rev = "de911e52678fae944db8dd656333b9f2493b59fd" }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 toml = "0.9"
 unicode-segmentation = "1"

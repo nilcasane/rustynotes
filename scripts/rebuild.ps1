@@ -54,7 +54,8 @@ try {
         Write-Output "RustyNotes started (PID $($new.Id)): $destination"
     } catch {
         if ($hadPrevious -and (!$new -or $new.HasExited)) {
-            if ($replaced) { [IO.File]::Replace($previous, $destination, $null) }
+            # PowerShell can coerce a null backup path to an invalid empty string.
+            if ($replaced) { [IO.File]::Replace($previous, $destination, [NullString]::Value) }
             if ($running.Count -eq 1) { Start-Process -FilePath $destination -WindowStyle Normal }
         }
         throw

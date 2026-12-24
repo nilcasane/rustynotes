@@ -8,7 +8,7 @@ Start with a compact 650 × 455 resizable sheet. Use Windows 11 rounded corners,
 
 The folder button, Explorer launch paths and file drops feed one queue. The worker opens each document by full path, checks for binary data and decodes the text before sending it to the editor. Only Markdown extensions enable formatting commands. The status bar shows the encoding and line endings. Ctrl+F searches the current document and Ctrl+P searches across documents.
 
-The library scans common text extensions and autosaves. Standalone files keep their original location and require explicit saves. Before switching away from unsaved work, pause the queue for Save, Discard or Cancel. Save As writes a UTF-8 copy. Only library notes can be renamed or moved to note trash.
+The library scans common text extensions and autosaves. Standalone files require explicit saves to the original. The disk worker checkpoints drafts in the profile when editing, switching documents and quitting. A changed or missing source recovers as an untitled buffer. Only library notes can be renamed or moved to note trash. Markdown commands on TXT offer conversion before editing the selection.
 
 ## Boundaries and milestones
 

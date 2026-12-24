@@ -21,7 +21,8 @@ use std::{
 
 #[derive(PartialEq, Clone, Copy)]
 enum Mode {
-    Confirm,
+    Convert(Cmd),
+    Discard,
     Find,
     Write,
     Search,
@@ -29,12 +30,18 @@ enum Mode {
     Rename,
     Delete,
 }
+impl Mode {
+    fn prompt(self) -> bool {
+        matches!(self, Self::Convert(_) | Self::Discard)
+    }
+}
 #[derive(Clone, Copy, PartialEq)]
 enum Cmd {
     OpenFile,
     NewText,
     Save,
     SaveAs,
+    Discard,
     Close,
     Find,
     New,
@@ -57,12 +64,26 @@ enum Cmd {
     Quit,
     Palette,
 }
+impl Cmd {
+    fn format(self, body: &mut Buffer) {
+        match self {
+            Cmd::Check => body.checklist(),
+            Cmd::Heading => body.prefix("# "),
+            Cmd::Bullet => body.prefix("- "),
+            Cmd::Bold => body.wrap("**"),
+            Cmd::Italic => body.wrap("*"),
+            Cmd::Code => body.wrap("```"),
+            _ => unreachable!("not a formatting command"),
+        }
+    }
+}
 const COMMANDS: &[(Cmd, &str, &str)] = &[
     (Cmd::New, "New note", "Ctrl+N"),
     (Cmd::NewText, "New text file", "Ctrl+Shift+N"),
     (Cmd::OpenFile, "Open file…", "Ctrl+O"),
     (Cmd::Save, "Save", "Ctrl+S"),
     (Cmd::SaveAs, "Save as…", "Ctrl+Shift+S"),
+    (Cmd::Discard, "Discard draft…", ""),
     (Cmd::Find, "Find in document", "Ctrl+F"),
     (Cmd::Close, "Close file", "Ctrl+W"),
     (Cmd::Search, "Find a note", "Ctrl+P"),
@@ -89,6 +110,7 @@ enum Action {
     Select(PathBuf, SelectionSource),
     NewText,
     Close,
+    SaveTitle,
     SaveAs,
     Reload,
     Open(String, PathBuf),
@@ -96,8 +118,8 @@ enum Action {
     Duplicate,
     Rename(String),
     Trash,
+    Convert(Cmd),
     Restart { uninstall: bool },
-    Quit,
 }
 #[derive(Clone, Copy, PartialEq)]
 enum SelectionSource {
@@ -110,7 +132,10 @@ enum Busy {
     Ready,
     Loading,
     Saving,
+    CreatingUnnamed,
+    Naming,
     Changing,
+    Converting(Cmd, usize, usize),
     Stopping,
 }
 
@@ -132,7 +157,6 @@ pub struct Notes {
     notes: Vec<Note>,
     active: Option<usize>,
     sidebar_focused: bool,
-    untitled: bool,
     find_query: String,
     body: Buffer,
     field: Buffer,
@@ -200,7 +224,6 @@ impl Notes {
             notes: vec![],
             active: None,
             sidebar_focused: false,
-            untitled: false,
             find_query: String::new(),
             body: Buffer::default(),
             field: Buffer::default(),
@@ -245,7 +268,7 @@ impl Notes {
         .detach();
         let weak = cx.weak_entity();
         w.on_window_should_close(cx, move |_, cx| {
-            let _ = weak.update(cx, |s, cx| s.run(Cmd::Close, cx));
+            let _ = weak.update(cx, |s, cx| s.run(Cmd::Hide, cx));
             false
         });
         cx.observe_window_bounds(w, |s, w, cx| {
@@ -327,11 +350,11 @@ impl Notes {
             Request::Create(t) => self.queue(Action::Create(t), cx),
             Request::Open(t, cwd) => self.queue(Action::Open(t, cwd), cx),
             Request::Files(paths) => self.open_paths(&paths, cx),
-            Request::Search(q) if self.mode != Mode::Confirm => self.mode(Mode::Search, &q),
+            Request::Search(q) if !self.mode.prompt() => self.mode(Mode::Search, &q),
             Request::Search(_) => {}
             Request::Preferences => self.run(Cmd::Settings, cx),
             Request::Restart(pid) if pid != std::process::id() => return,
-            Request::Restart(_) | Request::Uninstall => {
+            Request::Restart(_) | Request::Uninstall | Request::Quit => {
                 // A pending navigation or Save As dialog must not block recovery.
                 // Let any in-flight storage operation finish first.
                 self.pending.clear();
@@ -346,7 +369,6 @@ impl Notes {
                     cx,
                 )
             }
-            Request::Quit => self.queue(Action::Quit, cx),
             _ => {}
         }
         cx.notify();
@@ -365,13 +387,12 @@ impl Notes {
         self.active.and_then(|i| self.notes.get(i))
     }
     fn locked(&self) -> bool {
-        matches!(
-            self.busy,
-            Busy::Changing | Busy::Loading | Busy::Stopping | Busy::Dialog
-        )
+        !matches!(self.busy, Busy::Ready | Busy::Saving)
     }
     fn hide(&mut self, cx: &mut Context<Self>) {
-        if !self.manual() {
+        if self.manual() && self.busy != Busy::Stopping {
+            self.checkpoint();
+        } else if !self.manual() {
             self.flush(cx)
         }
         self.persist();
@@ -401,17 +422,28 @@ impl Notes {
     }
     fn changed(&mut self, cx: &mut Context<Self>) {
         if self.mode == Mode::Write {
+            if let Some(i) = self.active
+                && self.notes[i].suggested.is_some()
+            {
+                self.notes[i].suggest_from(&self.body.text);
+            }
             self.dirty = self.busy == Busy::Saving
                 || self.body.text != self.current().map_or("", |n| &n.body);
             self.revision += 1;
-            if !self.dirty || self.manual() || self.save_timer.is_some() {
+            if (!self.dirty && !self.manual()) || self.save_timer.is_some() {
                 return;
             }
             self.save_timer = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor()
                     .timer(Duration::from_millis(240))
                     .await;
-                let _ = this.update(cx, |s, cx| s.flush(cx));
+                let _ = this.update(cx, |s, cx| {
+                    if s.manual() {
+                        s.checkpoint()
+                    } else {
+                        s.flush(cx)
+                    }
+                });
             }));
         } else {
             self.cursor = 0;
@@ -421,7 +453,7 @@ impl Notes {
     }
     fn pump(&mut self, cx: &mut Context<Self>) {
         while self.busy == Busy::Ready && !self.pending.is_empty() {
-            if self.mode == Mode::Confirm {
+            if self.mode.prompt() {
                 return;
             }
             if let Some(Action::Select(path, source)) = self.pending.front()
@@ -440,51 +472,69 @@ impl Notes {
                 self.save_as(cx);
                 return;
             }
+            // Autosave the text independently. Commit the filename only on
+            // explicit save or when leaving the note, after the last write.
+            if !self.dirty
+                && !self.manual()
+                && !matches!(
+                    self.pending.front(),
+                    Some(Action::Rename(_) | Action::Trash | Action::Convert(_))
+                )
+                && let Some(i) = self.active
+                && let Some(name) = self.notes[i].suggested.as_ref()
+            {
+                if name != &self.notes[i].title {
+                    self.busy = Busy::Naming;
+                    self.send(Job::FinalizeName(self.notes[i].clone(), name.clone()));
+                    return;
+                }
+                self.notes[i].suggested = None;
+            }
             if let Some(&Action::Restart { uninstall }) = self.pending.front()
                 && (!self.dirty || self.manual() || self.save_failed)
             {
                 self.pending.pop_front();
-                if uninstall && !self.dirty {
-                    self.persist();
-                    self.busy = Busy::Stopping;
-                    self.send(Job::Stop);
-                } else {
-                    self.prepare_restart(uninstall);
-                }
+                self.prepare_restart(uninstall);
                 return;
             }
-            if self.dirty
-                && !((self.save_failed || self.manual())
-                    && matches!(self.pending.front(), Some(Action::Duplicate)))
+            if self.manual() && (self.dirty || self.save_timer.is_some()) {
+                self.checkpoint();
+            } else if self.dirty
+                && !(self.save_failed && matches!(self.pending.front(), Some(Action::Duplicate)))
             {
-                if self.manual() {
-                    self.mode(Mode::Confirm, "");
-                    self.native.show(true);
-                    cx.notify()
-                } else {
-                    self.flush(cx)
-                }
+                self.flush(cx);
                 return;
             }
-            let job = match self.pending.pop_front().unwrap() {
+            let action = self.pending.pop_front().unwrap();
+            let unnamed = matches!(&action, Action::Create(t) if t.is_empty());
+            let job = match action {
                 Action::SaveAs | Action::Restart { .. } => unreachable!(),
+                Action::SaveTitle => continue,
                 Action::NewText => {
-                    self.select(None);
-                    self.untitled = true;
+                    let scratch = Note::scratch(&self.notes, "txt");
+                    self.notes.insert(0, scratch);
+                    self.select(Some(0));
                     continue;
                 }
                 Action::Close => {
-                    if self.manual() {
+                    if self.manual() && !self.dirty {
                         if let Some(i) = self.active {
                             self.notes.remove(i);
                         }
                         self.select((!self.notes.is_empty()).then_some(0));
+                        self.checkpoint();
                     } else {
                         self.hide(cx)
                     }
                     continue;
                 }
                 Action::Reload => {
+                    if self.manual() && (self.dirty || self.current().is_some_and(|n| n.scratch)) {
+                        self.error = Some(
+                            "Draft kept. Save it or choose Discard draft before reloading.".into(),
+                        );
+                        continue;
+                    }
                     if let Some(n) = self.current().filter(|n| n.external) {
                         Job::Open(n.path.clone())
                     } else {
@@ -493,7 +543,15 @@ impl Notes {
                         return;
                     }
                 }
-                Action::File(path) => Job::Open(path),
+                Action::File(path) => {
+                    if let Some(i) = self.index_for_path(&path)
+                        && self.notes[i].draft.is_some()
+                    {
+                        self.select(Some(i));
+                        continue;
+                    }
+                    Job::Open(path)
+                }
                 Action::Select(path, source) => {
                     if let Some(i) = self.index_for_path(&path) {
                         self.select(Some(i));
@@ -546,6 +604,7 @@ impl Notes {
                             .unwrap_or("txt"),
                     );
                     if n.title == name {
+                        self.notes[self.active.unwrap()].suggested = None;
                         continue;
                     }
                     Job::Rename(n.clone(), name)
@@ -554,26 +613,37 @@ impl Notes {
                     let Some(n) = self.current() else { continue };
                     Job::Trash(n.clone())
                 }
-                Action::Quit => {
-                    self.persist();
-                    self.busy = Busy::Stopping;
-                    self.send(Job::Stop);
+                Action::Convert(cmd) => {
+                    self.convert(cmd, cx);
                     return;
                 }
             };
-            self.busy = Busy::Changing;
+            self.busy = if unnamed {
+                Busy::CreatingUnnamed
+            } else {
+                Busy::Changing
+            };
             self.send(job);
         }
         cx.notify()
     }
     fn reply(&mut self, r: Reply, cx: &mut Context<Self>) {
         let saving = self.busy == Busy::Saving;
+        let unnamed = self.busy == Busy::CreatingUnnamed;
+        let naming = self.busy == Busy::Naming;
+        let converting = match self.busy {
+            Busy::Converting(cmd, anchor, head) => {
+                self.body.go(anchor, false);
+                self.body.go(head, true);
+                Some(cmd)
+            }
+            _ => None,
+        };
         if !matches!(r, Reply::StateError(_)) {
             self.busy = Busy::Ready
         }
         match r {
             Reply::Loaded(notes, warning, snapshot) => {
-                self.untitled = false;
                 self.dirty = false;
                 self.save_failed = false;
                 let mut notes = notes;
@@ -590,7 +660,7 @@ impl Notes {
                         })
                     })
                     .or((!self.notes.is_empty()).then_some(0));
-                self.body = Buffer::new(self.current().map_or("", |n| &n.body));
+                self.load_buffer();
                 if let Some(state) = snapshot {
                     self.restore(*state);
                 }
@@ -598,10 +668,13 @@ impl Notes {
                 self.reveal = true;
                 self.filter();
             }
-            Reply::Saved(n) | Reply::Created(n) if saving => {
+            Reply::Saved(mut n) | Reply::Created(mut n) if saving => {
                 if let Some(i) = self.active {
+                    // The user may have changed the first line during the write.
+                    n.suggested = self.notes[i].suggested.take();
                     self.notes[i] = n
                 } else {
+                    n.suggest_from(&self.body.text);
                     self.session.last_note = Some(n.title.clone());
                     self.notes.insert(0, n);
                     self.active = Some(0);
@@ -610,14 +683,19 @@ impl Notes {
                 self.dirty = self.revision != self.saving_revision
                     && self.body.text != self.current().map_or("", |n| &n.body);
                 self.save_failed = false;
+                if self.manual() {
+                    self.checkpoint();
+                }
                 self.filter();
                 if self.dirty && !self.manual() && self.save_timer.is_none() {
                     self.flush(cx)
                 }
             }
-            Reply::Opened(n) | Reply::SavedAs(n) => {
+            Reply::Opened(n) => {
                 if let Some(i) = self.index_for_path(&n.path) {
-                    self.notes[i] = n;
+                    if self.notes[i].draft.is_none() {
+                        self.notes[i] = n;
+                    }
                     self.select(Some(i))
                 } else {
                     self.notes.insert(0, n);
@@ -626,6 +704,33 @@ impl Notes {
                 if !matches!(self.pending.front(), Some(Action::File(_))) {
                     self.error = self.open_error.take();
                 }
+            }
+            Reply::SavedAs(n) => {
+                if let Some(i) = self.active {
+                    if self.notes[i].scratch {
+                        self.notes.remove(i);
+                    } else {
+                        self.notes[i].draft = None;
+                        self.notes[i].suggested = None;
+                    }
+                }
+                let formatted = converting.map(|cmd| {
+                    let mut body = std::mem::take(&mut self.body);
+                    cmd.format(&mut body);
+                    body
+                });
+                if let Some(i) = self.index_for_path(&n.path) {
+                    self.notes[i] = n;
+                    self.select(Some(i))
+                } else {
+                    self.notes.insert(0, n);
+                    self.select(Some(0))
+                }
+                if let Some(body) = formatted {
+                    self.body = body;
+                }
+                self.error = None;
+                self.checkpoint();
             }
             Reply::OpenFailed(e) => {
                 if matches!(self.pending.front(), Some(Action::File(_))) {
@@ -636,14 +741,34 @@ impl Notes {
                 }
                 self.native.show(true);
             }
-            Reply::Created(n) => {
+            Reply::Created(mut n) => {
+                if unnamed || converting.is_some() {
+                    n.suggest_from(&n.body.clone());
+                }
                 self.notes.insert(0, n);
-                self.select(Some(0))
+                self.select(Some(0));
+                if let Some(cmd) = converting {
+                    self.run(cmd, cx);
+                }
             }
-            Reply::Renamed(old, n) => {
+            Reply::Renamed(old, mut n) => {
                 if let Some(i) = self.index_for_path(&old) {
+                    if converting.is_some() && n.suggested.is_some() {
+                        n.suggest_from(&self.body.text);
+                    } else {
+                        n.suggested = None;
+                    }
                     self.notes[i] = n;
-                    self.select(Some(i))
+                    if naming || converting.is_some() {
+                        self.session.last_note = Some(self.notes[i].title.clone());
+                        self.persist();
+                        self.filter();
+                        if let Some(cmd) = converting {
+                            self.run(cmd, cx);
+                        }
+                    } else {
+                        self.select(Some(i))
+                    }
                 }
             }
             Reply::Trashed(t) => {
@@ -657,7 +782,7 @@ impl Notes {
                 cx.quit();
                 return;
             }
-            Reply::StateError(e) => self.error = Some(format!("Window state: {e}")),
+            Reply::StateError(e) => self.error = Some(e),
             Reply::Failed(e) => {
                 if let Some(&Action::Restart { uninstall }) = self.pending.front() {
                     self.pending.clear();
@@ -678,12 +803,10 @@ impl Notes {
         cx.notify()
     }
     fn select(&mut self, index: Option<usize>) {
-        self.untitled = false;
         self.active = index;
-        self.dirty = false;
         self.save_failed = false;
         self.save_timer = None;
-        self.body = Buffer::new(self.current().map_or("", |n| &n.body));
+        self.load_buffer();
         if let Some(n) = self.current().filter(|n| !n.external) {
             self.session.last_note = Some(n.title.clone());
         }
@@ -736,7 +859,7 @@ impl Notes {
         self.cursor = self.cursor.min(self.results.len().saturating_sub(1))
     }
     fn run(&mut self, c: Cmd, cx: &mut Context<Self>) {
-        if self.mode == Mode::Confirm || matches!(self.busy, Busy::Dialog | Busy::Stopping) {
+        if self.mode.prompt() || matches!(self.busy, Busy::Dialog | Busy::Stopping) {
             return;
         }
         if !self.can_run(c) {
@@ -763,18 +886,19 @@ impl Notes {
             }
             Cmd::New => self.queue(Action::Create(String::new()), cx),
             Cmd::Reload => self.queue(Action::Reload, cx),
-            Cmd::Search => self.mode(Mode::Search, ""),
+            Cmd::Search => {
+                if self.manual() && self.save_timer.is_some() {
+                    self.checkpoint();
+                }
+                self.mode(Mode::Search, "")
+            }
             Cmd::Palette => self.mode(Mode::Palette, ""),
             Cmd::Rename => {
-                if let Some(n) = self.current() {
-                    let t = n.title.clone();
-                    self.mode(Mode::Rename, &t)
-                } else if self.dirty {
+                let name = self.proposed_name();
+                if self.current().is_none() && self.dirty {
                     self.flush(cx);
-                    self.mode(Mode::Rename, "Untitled")
-                } else {
-                    self.mode(Mode::Rename, "Untitled")
                 }
+                self.mode(Mode::Rename, &name)
             }
             Cmd::Duplicate => self.queue(Action::Duplicate, cx),
             Cmd::Delete => {
@@ -782,7 +906,8 @@ impl Notes {
                     self.mode(Mode::Delete, "")
                 }
             }
-            Cmd::Quit => self.queue(Action::Quit, cx),
+            Cmd::Quit => self.queue(Action::Restart { uninstall: false }, cx),
+            Cmd::Discard => self.mode(Mode::Discard, ""),
             Cmd::Hide => self.hide(cx),
             Cmd::Sidebar => {
                 self.session.sidebar = !self.session.sidebar;
@@ -807,16 +932,13 @@ impl Notes {
             }
             Cmd::Check | Cmd::Heading | Cmd::Bullet | Cmd::Bold | Cmd::Italic | Cmd::Code => {
                 if !self.locked() {
-                    match c {
-                        Cmd::Check => self.body.checklist(),
-                        Cmd::Heading => self.body.prefix("# "),
-                        Cmd::Bullet => self.body.prefix("- "),
-                        Cmd::Bold => self.body.wrap("**"),
-                        Cmd::Italic => self.body.wrap("*"),
-                        _ => self.body.wrap("```"),
+                    if !self.markdown() {
+                        self.mode(Mode::Convert(c), "");
+                    } else {
+                        c.format(&mut self.body);
+                        self.changed(cx);
+                        self.reveal = true;
                     }
-                    self.changed(cx);
-                    self.reveal = true
                 }
             }
         }
@@ -824,9 +946,26 @@ impl Notes {
     }
     fn accept(&mut self, cx: &mut Context<Self>) {
         match self.mode {
-            Mode::Confirm => {
+            Mode::Convert(cmd) => {
                 self.mode(Mode::Write, "");
-                self.save_now(cx)
+                self.pending.push_front(Action::Convert(cmd));
+                self.pump(cx)
+            }
+            Mode::Discard => {
+                self.mode(Mode::Write, "");
+                if let Some(i) = self.active
+                    && self.notes[i].external
+                {
+                    self.notes[i].draft = None;
+                    if self.notes[i].scratch {
+                        self.notes.remove(i);
+                        self.select((!self.notes.is_empty()).then_some(0));
+                    } else {
+                        self.select(Some(i));
+                    }
+                    self.checkpoint();
+                }
+                self.pump(cx);
             }
             Mode::Find => self.find(false),
             Mode::Rename => {

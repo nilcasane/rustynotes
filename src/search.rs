@@ -78,10 +78,14 @@ pub fn matches(notes: &[Note], query: &str) -> Vec<usize> {
         .iter()
         .enumerate()
         .filter_map(|(i, n)| {
-            let title = score(&n.title.to_lowercase(), &q).map(|s| s + 3500);
+            let title = score(&n.proposed_name().to_lowercase(), &q).map(|s| s + 3500);
+            let content = match &n.draft {
+                Some(draft) => score(&draft.text.to_lowercase(), &q),
+                None => score(&n.index, &q),
+            };
             title
                 .into_iter()
-                .chain(score(&n.index, &q))
+                .chain(content)
                 .max()
                 .map(|rank| (std::cmp::Reverse(rank), i))
         })

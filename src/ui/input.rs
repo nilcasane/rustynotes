@@ -162,11 +162,14 @@ impl Notes {
     fn editor_key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let key = e.keystroke.key.as_str();
         let m = e.keystroke.modifiers;
-        if self.mode == Mode::Confirm {
+        if self.mode.prompt() {
             match key {
-                "escape" => self.cancel(),
-                "enter" => self.accept(cx),
-                "d" if m.alt => self.discard(cx),
+                "escape" => self.cancel(cx),
+                "enter" if !e.is_held => self.accept(cx),
+                "q" if m.control => {
+                    self.mode(Mode::Write, "");
+                    self.run(Cmd::Quit, cx);
+                }
                 _ => {}
             }
         } else if key == "f3" && matches!(self.mode, Mode::Find | Mode::Write) {
@@ -294,7 +297,8 @@ impl Notes {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(self.mode, Mode::Delete | Mode::Confirm)
+        if self.mode == Mode::Delete
+            || self.mode.prompt()
             || self.mode == Mode::Write && self.locked()
         {
             return;

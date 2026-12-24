@@ -1,9 +1,10 @@
 use crate::{
     config::Session,
     document::{self, Format},
-    restart::Restart,
+    restart::{Draft, Restart},
 };
 use std::{
+    ffi::OsStr,
     fs::{self, OpenOptions},
     io::{self, Read, Write},
     os::windows::ffi::OsStrExt,
@@ -75,11 +76,16 @@ fn atomic_checked(
 #[derive(Clone, Debug)]
 pub struct Note {
     pub title: String,
+    // The on-disk name stays stable while autosaves run. Only new unnamed notes
+    // and unsaved scratch documents have a live filename suggestion.
+    pub suggested: Option<String>,
     pub body: Arc<str>,
     pub index: Arc<str>,
     pub preview: String,
     pub path: PathBuf,
     pub external: bool,
+    pub scratch: bool,
+    pub draft: Option<Box<Draft>>,
     pub format: Format,
     original: Option<Arc<[u8]>>,
 }
@@ -109,6 +115,7 @@ impl Note {
         };
         Ok(Self {
             title,
+            suggested: None,
             path,
             body,
             index,
@@ -116,7 +123,55 @@ impl Note {
             original,
             format,
             external,
+            scratch: false,
+            draft: None,
         })
+    }
+    pub fn scratch(notes: &[Note], ext: &str) -> Self {
+        let mut number = 1;
+        loop {
+            let name = if number == 1 {
+                format!("Untitled.{ext}")
+            } else {
+                format!("Untitled {number}.{ext}")
+            };
+            if !notes.iter().any(|n| n.title.eq_ignore_ascii_case(&name)) {
+                let mut note =
+                    Self::from_disk(name.into(), Vec::new(), true).expect("valid empty document");
+                note.scratch = true;
+                note.suggest_from("");
+                note.format = Format::plain();
+                return note;
+            }
+            number += 1;
+        }
+    }
+    pub fn plain_text(&self) -> bool {
+        self.path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case(OsStr::new("txt")))
+    }
+    pub fn suggest_from(&mut self, text: &str) {
+        let ext = self
+            .path
+            .extension()
+            .and_then(OsStr::to_str)
+            .unwrap_or("txt");
+        self.suggested = Some(first_line_name(text, ext).unwrap_or_else(|| self.title.clone()));
+    }
+    pub fn proposed_name(&self) -> &str {
+        self.suggested.as_deref().unwrap_or(&self.title)
+    }
+    pub fn display_title(&self) -> &str {
+        let name = self.proposed_name();
+        if self.plain_text() {
+            Path::new(name)
+                .file_stem()
+                .and_then(OsStr::to_str)
+                .unwrap_or(name)
+        } else {
+            name
+        }
     }
     pub fn markdown(&self) -> bool {
         document::markdown(&self.path)
@@ -141,6 +196,46 @@ pub fn filename(name: &str, default: &str) -> String {
     } else {
         format!("{name}.{default}")
     }
+}
+
+/// Keep the document's extension even when the heading contains dots.
+pub fn first_line_name(text: &str, ext: &str) -> Option<String> {
+    // Bound the work per keystroke, even for large single-line documents.
+    let text = &text[..text.floor_char_boundary(text.len().min(512))];
+    let line = text.split(['\r', '\n']).next()?.trim_start();
+    let line = if ext == "md" {
+        let heading = line.trim_start_matches('#');
+        if heading.starts_with(char::is_whitespace) {
+            heading.trim_start()
+        } else {
+            line
+        }
+    } else {
+        line
+    };
+    let mut name = String::new();
+    let mut separator = false;
+    for ch in line.chars().take(80) {
+        if ch.is_control() || ch.is_whitespace() || r#"<>:"/\|?*"#.contains(ch) {
+            separator = !name.is_empty();
+            continue;
+        }
+        if separator {
+            name.push(' ');
+        }
+        name.push(ch);
+        separator = false;
+    }
+    let stem = name.trim_matches([' ', '.']);
+    if stem.is_empty() {
+        return None;
+    }
+    let mut filename = format!("{stem}.{ext}");
+    if validate(&filename).is_err() {
+        // Reserved Windows device names such as CON and COM1.
+        filename.insert(0, '_');
+    }
+    Some(filename)
 }
 pub fn validate(title: &str) -> io::Result<()> {
     let base = title
@@ -183,18 +278,29 @@ fn library_name(title: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn markdown_error(e: io::Error) -> io::Error {
+    if e.kind() == io::ErrorKind::AlreadyExists {
+        io::Error::other(
+            "A Markdown file with that name already exists. Choose a different name first.",
+        )
+    } else {
+        e
+    }
+}
+
 pub enum Job {
     Load,
     Open(PathBuf),
     SaveAs(PathBuf, Arc<str>, Format),
+    MarkdownCopy(Note, Arc<str>),
     Create(String, Arc<str>),
     Save(Note, Arc<str>),
+    FinalizeName(Note, String),
     Rename(Note, String),
     Trash(Note),
     State(Session),
     Restart(Session, Box<Restart>),
-    Restored,
-    Stop,
+    Checkpoint(Box<Restart>),
 }
 pub enum Reply {
     Loaded(Vec<Note>, Option<String>, Option<Box<Restart>>),
@@ -211,6 +317,33 @@ pub enum Reply {
 }
 pub struct Store(pub PathBuf);
 impl Store {
+    fn unique_name<T>(
+        &self,
+        name: String,
+        mut write: impl FnMut(PathBuf) -> io::Result<T>,
+    ) -> io::Result<T> {
+        library_name(&name)?;
+        let path = Path::new(&name);
+        let stem = path.file_stem().unwrap().to_string_lossy();
+        let ext = path
+            .extension()
+            .map(|e| format!(".{}", e.to_string_lossy()))
+            .unwrap_or_default();
+        for count in 1..=10000 {
+            let filename = if count == 1 {
+                name.clone()
+            } else {
+                format!("{stem} {count}{ext}")
+            };
+            validate(&filename)?;
+            match write(self.0.join(filename)) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                result => return result,
+            }
+        }
+        Err(io::Error::other("Too many duplicate names"))
+    }
+
     fn external(&self, path: &Path) -> bool {
         !path.parent().is_some_and(|p| same_path(p, &self.0)) || !document::library_file(path)
     }
@@ -310,32 +443,45 @@ impl Store {
                     path.file_name().unwrap_or_default().to_string_lossy()
                 )),
             }),
-            Job::Create(name, body) => {
-                library_name(&name)?;
-                let path = Path::new(&name);
-                let stem = path.file_stem().unwrap().to_string_lossy();
-                let ext = path
-                    .extension()
-                    .map(|e| format!(".{}", e.to_string_lossy()))
-                    .unwrap_or_default();
-                for count in 1..=10000 {
-                    let filename = if count == 1 {
-                        name.clone()
-                    } else {
-                        format!("{stem} {count}{ext}")
-                    };
-                    validate(&filename)?;
-                    let dest = self.0.join(&filename);
-                    let n = Note::from_disk(dest, body.as_bytes().to_vec(), false)?;
-                    match atomic(&n.path, n.bytes(), false) {
-                        Ok(()) => return Ok(Reply::Created(n)),
-                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                        Err(e) => return Err(e),
-                    }
+            Job::Create(name, body) => self.unique_name(name, |dest| {
+                let n = Note::from_disk(dest, body.as_bytes().to_vec(), false)?;
+                atomic(&n.path, n.bytes(), false)?;
+                Ok(Reply::Created(n))
+            }),
+            Job::FinalizeName(mut n, name) => {
+                if n.external {
+                    return Err(io::Error::other("Use Save As for an external file."));
                 }
-                Err(io::Error::other("Too many duplicate names"))
+                self.check(&n)?;
+                let dest = self.unique_name(name, |dest| {
+                    if n.path != dest {
+                        move_file(&n.path, &dest, false)?;
+                    }
+                    Ok(dest)
+                })?;
+                n.title = dest.file_name().unwrap().to_string_lossy().into_owned();
+                n.suggested = None;
+                Ok(Reply::Renamed(std::mem::replace(&mut n.path, dest), n))
             }
-            Job::Save(n, body) => self.save(&n, &body, n.format).map(Reply::Saved),
+            Job::Save(n, body) => {
+                if n.scratch {
+                    return Err(io::Error::other("Choose a filename with Save As."));
+                }
+                self.save(&n, &body, n.format).map(Reply::Saved)
+            }
+            Job::MarkdownCopy(n, body) => {
+                let path = n.path.with_extension("md");
+                let format = n.format.utf8_copy();
+                let mut copy = Note::from_disk(path, format.encode(&body)?, true)?;
+                if copy.body != body {
+                    return Err(io::Error::other(
+                        "The Markdown copy could not preserve the text.",
+                    ));
+                }
+                copy.format = format;
+                atomic(&copy.path, copy.bytes(), false).map_err(markdown_error)?;
+                Ok(Reply::SavedAs(copy))
+            }
             Job::SaveAs(path, body, format) => {
                 let path = std::path::absolute(path)?;
                 let format = format.utf8_copy();
@@ -359,7 +505,13 @@ impl Store {
                 library_name(&name)?;
                 self.check(&n)?;
                 let dest = self.0.join(&name);
-                move_file(&n.path, &dest, false)?;
+                move_file(&n.path, &dest, false).map_err(|e| {
+                    if n.plain_text() && document::markdown(&dest) {
+                        markdown_error(e)
+                    } else {
+                        e
+                    }
+                })?;
                 let old = std::mem::replace(&mut n.path, dest);
                 n.title = name;
                 Ok(Reply::Renamed(old, n))
@@ -391,6 +543,7 @@ pub fn worker(
     std::thread::spawn(move || {
         let store = Store(dir);
         let mut initial = true;
+        let mut owns_snapshot = false;
         let persist = |state: Session| {
             let text = toml::to_string(&state).map_err(io::Error::other)?;
             atomic(&home.join("session.toml"), text.as_bytes(), true)
@@ -401,7 +554,7 @@ pub fn worker(
                     Ok(()) => continue,
                     Err(e) => Reply::StateError(e.to_string()),
                 },
-                Job::Restart(session, snapshot) => match snapshot.save(&home) {
+                Job::Restart(session, snapshot) => match snapshot.save(&home, owns_snapshot) {
                     Ok(()) => {
                         // Window geometry is secondary to recovering the user's work.
                         let _ = persist(session);
@@ -410,14 +563,13 @@ pub fn worker(
                     }
                     Err(e) => Reply::Failed(format!("Could not save your work for restart: {e}")),
                 },
-                Job::Restored => match Restart::acknowledge(&home) {
-                    Ok(()) => continue,
-                    Err(e) => Reply::StateError(format!("Could not clear restart.toml: {e}")),
+                Job::Checkpoint(snapshot) => match snapshot.save(&home, owns_snapshot) {
+                    Ok(()) => {
+                        owns_snapshot = true;
+                        continue;
+                    }
+                    Err(e) => Reply::StateError(format!("Could not preserve drafts: {e}")),
                 },
-                Job::Stop => {
-                    let _ = out.send_blocking(Reply::Stopped);
-                    break;
-                }
                 j => store
                     .run(j)
                     .unwrap_or_else(|e| Reply::Failed(e.to_string())),
@@ -425,8 +577,25 @@ pub fn worker(
             if initial && let Reply::Loaded(notes, warning, snapshot) = &mut reply {
                 initial = false;
                 match Restart::load(&home, &store, notes, warning) {
-                    Ok(state) => *snapshot = state,
-                    Err(e) => *warning = Some(format!("Could not read restart.toml: {e}")),
+                    Ok(state) => {
+                        owns_snapshot = state.is_some();
+                        *snapshot = state;
+                    }
+                    Err(e) => {
+                        // Never overwrite unreadable recovery data. Quarantine malformed
+                        // snapshots so a new session can still save and close normally.
+                        let backup = format!("restart-{}.toml", serial());
+                        *warning = Some(
+                            if e.kind() == io::ErrorKind::InvalidData
+                                && move_file(&home.join("restart.toml"), &home.join(&backup), false)
+                                    .is_ok()
+                            {
+                                format!("Unreadable session preserved in {backup}")
+                            } else {
+                                format!("Could not read restart.toml: {e}")
+                            },
+                        );
+                    }
                 }
             }
             if out.send_blocking(reply).is_err() {
@@ -450,6 +619,52 @@ mod tests {
         assert!(validate("Résumé 📝").is_ok());
     }
     #[test]
+    fn first_line_suggestions() {
+        assert_eq!(
+            first_line_name("  Reunió:  demà?  \r\ntext", "txt").as_deref(),
+            Some("Reunió demà.txt")
+        );
+        assert_eq!(first_line_name("  \nnext", "txt"), None);
+        assert_eq!(first_line_name("CON", "txt").as_deref(), Some("_CON.txt"));
+        assert_eq!(
+            first_line_name("## Project v1.2\nbody", "md").as_deref(),
+            Some("Project v1.2.md")
+        );
+        assert_eq!(
+            first_line_name(&"📝".repeat(150), "txt").unwrap(),
+            format!("{}.txt", "📝".repeat(80))
+        );
+    }
+
+    #[test]
+    fn live_name_becomes_a_unique_filename_on_save() -> io::Result<()> {
+        let d = std::env::temp_dir().join(serial());
+        let s = Store(d.clone());
+        s.load()?;
+        s.run(Job::Create("Plans.txt".into(), "original".into()))?;
+        let Reply::Created(mut n) =
+            s.run(Job::Create("Untitled.txt".into(), "Plans\nbody".into()))?
+        else {
+            panic!()
+        };
+        n.suggest_from("P");
+        assert_eq!(n.display_title(), "P");
+        n.suggest_from("Plans\nbody");
+        assert_eq!(n.display_title(), "Plans");
+        assert_eq!(n.title, "Untitled.txt");
+        let name = n.proposed_name().to_owned();
+        let Reply::Renamed(old, saved) = s.run(Job::FinalizeName(n, name))? else {
+            panic!()
+        };
+        assert!(!old.exists());
+        assert!(saved.suggested.is_none());
+        assert_eq!(saved.title, "Plans 2.txt");
+        assert_eq!(fs::read_to_string(saved.path)?, "Plans\nbody");
+        assert_eq!(fs::read_to_string(d.join("Plans.txt"))?, "original");
+        fs::remove_dir_all(d)
+    }
+
+    #[test]
     fn shared_stem_and_library_extensions() -> io::Result<()> {
         let d = std::env::temp_dir().join(serial());
         let s = Store(d.clone());
@@ -462,6 +677,9 @@ mod tests {
         assert_eq!(notes.len(), 2);
         let plain = notes.into_iter().find(|n| !n.markdown()).unwrap();
         assert_eq!(plain.title, "Plan.txt");
+        assert_eq!(plain.display_title(), "Plan");
+        assert!(s.run(Job::Rename(plain.clone(), "Plan.md".into())).is_err());
+        assert_eq!(fs::read_to_string(d.join("Plan.txt"))?, "plain");
         assert!(!plain.external);
         assert!(
             s.run(Job::Rename(plain.clone(), "Plan.unknown".into()))
@@ -472,6 +690,28 @@ mod tests {
         let entry = fs::read_dir(d.join(".trash"))?.next().unwrap()?;
         assert!(entry.file_name().to_string_lossy().ends_with("-Plan.txt"));
         fs::remove_dir_all(d)
+    }
+
+    #[test]
+    fn markdown_copy_keeps_original_and_never_replaces_existing_file() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(serial());
+        let store = Store(dir.join("Notes"));
+        store.load()?;
+        let path = dir.join("a.b.TXT");
+        fs::write(&path, "original")?;
+        let note = store.open(&path)?;
+        assert_eq!(note.display_title(), "a.b");
+        let Reply::SavedAs(copy) =
+            store.run(Job::MarkdownCopy(note.clone(), "**draft**".into()))?
+        else {
+            panic!()
+        };
+        assert_eq!(copy.display_title(), "a.b.md");
+        assert!(copy.markdown() && copy.external);
+        assert!(store.run(Job::MarkdownCopy(note, "other".into())).is_err());
+        assert_eq!(fs::read_to_string(&copy.path)?, "**draft**");
+        assert_eq!(fs::read_to_string(path)?, "original");
+        fs::remove_dir_all(dir)
     }
 
     #[test]

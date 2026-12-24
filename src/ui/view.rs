@@ -180,6 +180,66 @@ fn styled(
         .with_font_family_overrides(fonts)
 }
 
+struct Hint(Palette, &'static str, &'static str);
+impl Render for Hint {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let Self(p, label, keys) = *self;
+        div()
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .px(px(10.))
+            .py(px(6.))
+            .rounded(px(7.))
+            .shadow_md()
+            .border_1()
+            .border_color(p.hover)
+            .bg(Hsla { a: 1., ..p.panel })
+            .text_color(p.text)
+            .text_size(px(12.))
+            .child(label)
+            .when(!keys.is_empty(), |d| {
+                d.child(div().text_color(p.muted).child(keys))
+            })
+    }
+}
+
+fn hint(
+    p: Palette,
+    label: &'static str,
+    keys: &'static str,
+) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    move |_, cx| cx.new(|_| Hint(p, label, keys)).into()
+}
+
+fn action_hint(p: Palette, cmd: Cmd, active: bool) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    // The palette does not list its own open command.
+    let (label, keys) = if cmd == Cmd::Palette {
+        ("Command palette", "Ctrl+K")
+    } else {
+        COMMANDS
+            .iter()
+            .find(|(c, _, _)| *c == cmd)
+            .map_or(("RustyNotes", ""), |&(_, label, keys)| (label, keys))
+    };
+    let label = match cmd {
+        Cmd::Pin if active => "Unpin window",
+        Cmd::Pin => "Keep on top",
+        Cmd::Sidebar if active => "Hide sidebar",
+        Cmd::Sidebar => "Show sidebar",
+        _ => label,
+    };
+    hint(p, label, keys)
+}
+
+fn pending_dot(p: Palette) -> Div {
+    div()
+        .flex_shrink_0()
+        .size(px(6.))
+        .rounded_full()
+        .bg(p.accent)
+}
+
 impl Notes {
     fn button(
         &self,
@@ -191,6 +251,7 @@ impl Notes {
     ) -> Stateful<Div> {
         div()
             .id(id)
+            .tooltip(action_hint(p, cmd, active))
             .size(px(30.))
             .rounded(px(8.))
             .flex()
@@ -203,15 +264,12 @@ impl Notes {
             .child(icon(id).text_color(if active { p.accent } else { p.muted }))
             .on_click(cx.listener(move |s, _, _, cx| s.run(cmd, cx)))
     }
-    fn header(&self, p: Palette, cx: &Context<Self>) -> Div {
-        let name = self.current().map_or(
-            if self.untitled {
-                "Untitled.txt"
-            } else {
-                "Untitled"
-            },
-            |n| &n.title,
-        );
+    fn header(&self, name: String, p: Palette, cx: &Context<Self>) -> Div {
+        let title_action = if self.manual() {
+            Cmd::SaveAs
+        } else {
+            Cmd::Rename
+        };
         div()
             .h(px(48.))
             .px(px(12.))
@@ -231,6 +289,7 @@ impl Notes {
             .child(
                 div()
                     .id("title")
+                    .tooltip(action_hint(p, title_action, false))
                     .max_w(relative(0.36))
                     .px(px(10.))
                     .py(px(5.))
@@ -241,19 +300,9 @@ impl Notes {
                     .cursor_pointer()
                     .hover(move |d| d.bg(p.hover))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .when(self.dirty && (self.manual() || self.save_failed), |d| {
-                        d.child(
-                            div()
-                                .flex_shrink_0()
-                                .size(px(6.))
-                                .rounded_full()
-                                .bg(p.accent),
-                        )
-                    })
-                    .child(div().min_w_0().truncate().child(name.to_owned()))
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        s.run(if s.manual() { Cmd::SaveAs } else { Cmd::Rename }, cx)
-                    })),
+                    .when(self.dirty, |d| d.child(pending_dot(p)))
+                    .child(div().min_w_0().truncate().child(name))
+                    .on_click(cx.listener(move |s, _, _, cx| s.run(title_action, cx))),
             )
             .child(
                 div()
@@ -263,7 +312,7 @@ impl Notes {
             )
             .child(self.button("pin", Cmd::Pin, self.session.pinned, p, cx))
             .child(self.button("menu", Cmd::Palette, false, p, cx))
-            .child(self.button("close", Cmd::Close, false, p, cx))
+            .child(self.button("close", Cmd::Hide, false, p, cx))
     }
     fn editor(&mut self, body: bool, p: Palette, w: &Window, cx: &Context<Self>) -> Div {
         let active = if body { self.mode == Mode::Write } else { true };
@@ -374,6 +423,7 @@ impl Notes {
         let searching = self.mode == Mode::Search;
         let mut field = div()
             .id("search")
+            .tooltip(action_hint(p, Cmd::Search, false))
             .flex()
             .items_center()
             .gap(px(7.))
@@ -414,6 +464,11 @@ impl Notes {
                     .map(|i| {
                         let index = if searching { app.results[i] } else { i };
                         let note = &app.notes[index];
+                        let pending = if app.active == Some(index) {
+                            app.dirty
+                        } else {
+                            note.draft.is_some()
+                        };
                         let chosen = if searching {
                             app.cursor == i
                         } else {
@@ -434,9 +489,23 @@ impl Notes {
                                 .when(!chosen, |d| d.hover(move |d| d.bg(p.hover)))
                                 .child(
                                     div()
-                                        .truncate()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(7.))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .child(note.title.clone()),
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .child(note.display_title().to_owned()),
+                                        )
+                                        .when(pending, |d| {
+                                            d.child(pending_dot(p).id(("draft", i)).tooltip(hint(
+                                                p,
+                                                "Unsaved changes",
+                                                "",
+                                            )))
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -444,7 +513,9 @@ impl Notes {
                                         .text_size(px(12. * app.look.scale))
                                         .truncate()
                                         .text_color(p.muted)
-                                        .child(if note.external {
+                                        .child(if note.scratch {
+                                            "New file".to_string()
+                                        } else if note.external {
                                             note.path
                                                 .parent()
                                                 .map(|p| p.display().to_string())
@@ -562,14 +633,17 @@ impl Notes {
             card = card.child(list)
         } else {
             let delete = self.mode == Mode::Delete;
-            let confirm = self.mode == Mode::Confirm;
+            let convert = matches!(self.mode, Mode::Convert(_));
+            let discard = self.mode == Mode::Discard;
             let find = self.mode == Mode::Find;
             card = card.p(px(18.)).gap(px(14.)).child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(16. * self.look.scale))
-                    .child(if confirm {
-                        "Save changes before continuing?"
+                    .child(if convert {
+                        "Convert to Markdown?"
+                    } else if discard {
+                        "Discard this draft?"
                     } else if find {
                         "Find in document"
                     } else if delete {
@@ -578,13 +652,28 @@ impl Notes {
                         "Name your note"
                     }),
             );
-            if confirm {
-                card = card.child(div().text_color(p.muted).truncate().child(
-                    self.current().map_or_else(
-                        || "Untitled.txt".to_owned(),
-                        |n| n.path.display().to_string(),
+            if convert {
+                let message = match self.current() {
+                    Some(n) if n.suggested.is_some() => {
+                        "Switch this draft to Markdown and apply the formatting.".to_string()
+                    }
+                    Some(n) if n.external => format!(
+                        "Create {}.md with your edits and formatting. The original file stays unchanged.",
+                        n.stem()
                     ),
-                ))
+                    Some(n) => format!(
+                        "Rename this note to {}.md and apply the formatting.",
+                        n.stem()
+                    ),
+                    None => "Create a Markdown note and apply the formatting.".to_string(),
+                };
+                card = card.child(div().text_color(p.muted).child(message))
+            } else if discard {
+                card = card.child(
+                    div()
+                        .text_color(p.muted)
+                        .child("Your unsaved changes will be lost."),
+                )
             } else if delete {
                 card = card
                     .child(
@@ -612,41 +701,39 @@ impl Notes {
                     .justify_end()
                     .items_center()
                     .gap(px(10.))
-                    .when(confirm, |d| {
-                        d.child(
-                            div()
-                                .id("discard")
-                                .px(px(8.))
-                                .py(px(7.))
-                                .text_color(p.danger)
-                                .cursor_pointer()
-                                .child("Discard")
-                                .on_click(cx.listener(|s, _, _, cx| s.discard(cx))),
-                        )
-                    })
                     .child(
                         div()
                             .id("cancel")
+                            .tooltip(hint(p, "Cancel", "Esc"))
                             .px(px(10.))
                             .py(px(7.))
                             .cursor_pointer()
                             .child("Cancel")
                             .on_click(cx.listener(|s, _, _, cx| {
-                                s.cancel();
+                                s.cancel(cx);
                                 cx.notify()
                             })),
                     )
                     .child(
                         div()
                             .id("accept")
+                            .tooltip(hint(p, "Confirm", "Enter"))
                             .rounded(px(8.))
                             .bg(p.hover)
                             .px(px(14.))
                             .py(px(7.))
                             .cursor_pointer()
-                            .text_color(if delete { p.danger } else { p.accent })
+                            .text_color(if delete || discard {
+                                p.danger
+                            } else {
+                                p.accent
+                            })
                             .child(if delete {
                                 "Delete"
+                            } else if convert {
+                                "Convert"
+                            } else if discard {
+                                "Discard"
                             } else if find {
                                 "Find next"
                             } else {
@@ -673,7 +760,7 @@ impl Notes {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|s, _, _, cx| {
-                    s.cancel();
+                    s.cancel(cx);
                     cx.notify()
                 }),
             );
@@ -694,19 +781,13 @@ impl Render for Notes {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let name = self.current().map_or_else(
             || {
-                if self.untitled {
-                    "Untitled.txt".into()
-                } else {
-                    "Untitled".into()
+                let mut name = self.proposed_name();
+                if name.ends_with(".txt") {
+                    name.truncate(name.len() - 4);
                 }
+                name
             },
-            |n| {
-                if n.external {
-                    n.path.display().to_string()
-                } else {
-                    n.title.clone()
-                }
-            },
+            |note| note.display_title().to_owned(),
         );
         let title = format!("{}{} — RustyNotes", if self.dirty { "*" } else { "" }, name);
         if title != self.caption {
@@ -733,7 +814,7 @@ impl Render for Notes {
                 MouseButton::Left,
                 cx.listener(|s, _, _, _| s.dragging = false),
             )
-            .child(self.header(p, cx));
+            .child(self.header(name, p, cx));
         let mut main = div().flex().flex_1().min_h_0();
         if self.session.sidebar || self.mode == Mode::Search {
             main = main.child(self.sidebar(p, w, cx))
@@ -756,7 +837,7 @@ impl Render for Notes {
                 MouseButton::Left,
                 cx.listener(|s, e, w, cx| {
                     if s.mode == Mode::Search {
-                        s.cancel();
+                        s.cancel(cx);
                         cx.notify()
                     } else if s.mode == Mode::Write && !s.dragging {
                         s.mouse(e, w, cx)
@@ -769,7 +850,7 @@ impl Render for Notes {
             "Saving…"
         } else if self.dirty {
             "Unsaved"
-        } else if self.untitled {
+        } else if self.current().is_some_and(|n| n.scratch) {
             "New file"
         } else if self.active.is_none() {
             "New note"
@@ -801,6 +882,8 @@ impl Render for Notes {
             footer = footer
                 .child(
                     div()
+                        .id("save-status")
+                        .tooltip(action_hint(p, Cmd::Save, false))
                         .flex()
                         .items_center()
                         .gap(px(5.))
@@ -820,6 +903,7 @@ impl Render for Notes {
                 .child(
                     div()
                         .id("keys")
+                        .tooltip(action_hint(p, Cmd::Palette, false))
                         .cursor_pointer()
                         .flex()
                         .items_center()
@@ -840,7 +924,12 @@ impl Render for Notes {
         root = root.child(main.child(editor)).child(footer);
         if matches!(
             self.mode,
-            Mode::Palette | Mode::Rename | Mode::Delete | Mode::Confirm | Mode::Find
+            Mode::Palette
+                | Mode::Rename
+                | Mode::Delete
+                | Mode::Convert(_)
+                | Mode::Discard
+                | Mode::Find
         ) {
             root = root.child(self.dialog(p, w, cx))
         }

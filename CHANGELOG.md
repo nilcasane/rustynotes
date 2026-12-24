@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.2
+
+- Suggest new note titles from the first line and keep the chosen name after saving.
+- Restore pending drafts and open documents after quitting without prompting to save. Keep external files unchanged until explicitly saved.
+- Offer Markdown conversion for TXT formatting shortcuts and preserve the selection.
+- Hide TXT extensions in titles, mark pending edits in the sidebar and show keyboard shortcuts on hover.
+
 ## 0.1.1
 
 - Follow RustyFiles palette, accent, font, text size and material changes live through `look.json`. Support HyperGlass with an Acrylic fallback.
