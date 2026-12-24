@@ -1,6 +1,11 @@
 name: Windows release
 on:
   workflow_dispatch:
+    inputs:
+      verify_tag:
+        description: 'Verify an existing release instead of building packages (e.g. v0.1.2)'
+        type: string
+        required: false
   push:
     tags: ['v*.*.*']
 
@@ -9,6 +14,7 @@ permissions:
 
 jobs:
   package:
+    if: inputs.verify_tag == ''
     runs-on: windows-latest
     strategy:
       matrix:
@@ -83,5 +89,41 @@ jobs:
             $zip = "packages/rustynotes-$arch/rustynotes-$version-$arch.zip"
             $assets += $zip, "$zip.sha256"
           }
-          gh release create $env:GITHUB_REF_NAME --verify-tag --title "RustyNotes $version" --notes "Built by GitHub Actions from $env:GITHUB_REF_NAME ($env:GITHUB_SHA)." @assets
+          gh release create $env:GITHUB_REF_NAME --repo $env:GITHUB_REPOSITORY --verify-tag --title "RustyNotes $version" --notes "Built by GitHub Actions from $env:GITHUB_REF_NAME ($env:GITHUB_SHA)." @assets
           if ($LASTEXITCODE -ne 0) { throw 'Release creation failed.' }
+
+  verify:
+    name: Verify published release
+    needs: publish
+    if: ${{ !cancelled() && (needs.publish.result == 'success' || inputs.verify_tag != '') }}
+    runs-on: windows-latest
+    steps:
+      - name: Download and verify published packages without a checkout
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.verify_tag || github.ref_name }}
+        run: |
+          $tag = $env:TAG
+          if ($tag -cnotmatch '^v\d+\.\d+\.\d+$') { throw 'Expected a version tag such as v0.1.2' }
+          gh release download $tag --repo $env:GITHUB_REPOSITORY
+          if ($LASTEXITCODE -ne 0) { throw 'Release download failed.' }
+          $version = $tag.Substring(1)
+          $entry = Get-Content -Raw addons-entry.json | ConvertFrom-Json
+          $base = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag"
+          if ($entry.version -cne $version -or $entry.icon -cne "$base/rustynotes-256.png" -or !(Test-Path rustynotes-256.png)) {
+            throw 'Invalid release metadata or missing icon.'
+          }
+          $sums = Get-Content SHA256SUMS.txt
+          foreach ($arch in 'x64', 'arm64') {
+            $name = "rustynotes-$version-$arch.zip"
+            $file = Get-Item -LiteralPath $name
+            $hash = (Get-FileHash -LiteralPath $name -Algorithm SHA256).Hash.ToLowerInvariant()
+            $record = $entry.files.$arch
+            $line = "$hash  $name"
+            if ($record.url -cne "$base/$name" -or $record.size -ne $file.Length -or $record.sha256 -cne $hash -or
+                $sums -cnotcontains $line -or (Get-Content -Raw -LiteralPath "$name.sha256").Trim() -cne $line) {
+              throw "Verification failed for $name"
+            }
+            Write-Output "Verified $name"
+          }
