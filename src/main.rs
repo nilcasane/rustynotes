@@ -2,6 +2,7 @@
 mod config;
 mod document;
 mod edit;
+mod look;
 mod markdown;
 mod restart;
 mod search;
@@ -32,7 +33,7 @@ fn start() -> Result<(), String> {
         ));
         return Ok(());
     }
-    let launch = config::parse(args.clone())?;
+    let mut launch = config::parse(args.clone())?;
     let home = config::home()?;
     let isolated = std::env::var_os("RUSTYNOTES_HOME").is_some();
     let marker = home.join(".startup");
@@ -63,7 +64,12 @@ fn start() -> Result<(), String> {
     } else {
         clear_startup().map_err(|e| e.to_string())?;
     }
-    let look = config::rusty_look();
+    launch.look_path = look::host_path().or_else(look::default_path);
+    let look = launch
+        .look_path
+        .as_deref()
+        .and_then(look::Look::read)
+        .unwrap_or_else(config::legacy_look);
     windows::use_default_picker_session();
     let theme = if settings.theme == Theme::Auto {
         look.theme.or(launch.theme).unwrap_or(Theme::System)
@@ -104,12 +110,7 @@ fn start() -> Result<(), String> {
             window_min_size: Some(size(px(380.), px(280.))),
             show: !resident,
             focus: !resident,
-            window_background: match (settings.mica, look.backdrop.as_str()) {
-                (false, _) | (_, "solid") => WindowBackgroundAppearance::Opaque,
-                (_, "micaalt") => WindowBackgroundAppearance::MicaAltBackdrop,
-                (_, "acrylic") => WindowBackgroundAppearance::Blurred,
-                _ => WindowBackgroundAppearance::MicaBackdrop,
-            },
+            window_background: look.background(theme, settings.mica),
             ..Default::default()
         };
         let result = cx.open_window_sync(options, move |w, cx| {

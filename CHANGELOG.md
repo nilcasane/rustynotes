@@ -2,6 +2,8 @@
 
 ## 0.1.1
 
+- Follow RustyFiles palette, accent, font, text size and material changes live through `look.json`. Support HyperGlass with an Acrylic fallback.
+- Mark the initial catalog entry as experimental and accept additional RustyFiles launch flags.
 - Build and publish Windows x64 and ARM64 packages, checksums and a combined RustyFiles catalog entry from version tags in GitHub Actions.
 - On launch, a newer RustyFiles add-on build takes over from the previous version in the same installation. Standalone copies in other folders stay separate.
 - Preserve unsaved text during updates and removal, even when a save prompt is open. If a library save fails, recover the edits in an untitled document.

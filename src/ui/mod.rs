@@ -1,3 +1,4 @@
+mod appearance;
 mod files;
 mod input;
 mod view;
@@ -114,7 +115,9 @@ enum Busy {
 }
 
 pub struct Notes {
-    look: crate::config::Look,
+    look: crate::look::Look,
+    look_watch: Option<Task<()>>,
+    glass: Option<appearance::GlassWindow>,
     native: Native,
     caption: String,
     open_error: Option<String>,
@@ -152,7 +155,7 @@ pub struct Notes {
 }
 
 pub struct Init {
-    pub look: crate::config::Look,
+    pub look: crate::look::Look,
     pub native: Native,
     pub home: PathBuf,
     pub settings: Settings,
@@ -188,6 +191,8 @@ impl Notes {
             session,
             theme,
             look,
+            look_watch: None,
+            glass: None,
             tx,
             busy: Busy::Loading,
             pending: VecDeque::new(),
@@ -230,7 +235,7 @@ impl Notes {
         cx.spawn_in(w, async move |this, cx| {
             while let Ok(l) = events.recv().await {
                 if this
-                    .update_in(cx, |app, _, cx| app.launch(l, false, cx))
+                    .update_in(cx, |app, w, cx| app.launch(l, false, w, cx))
                     .is_err()
                 {
                     break;
@@ -262,30 +267,40 @@ impl Notes {
         })
         .detach();
         cx.observe_window_activation(w, |s, w, cx| {
+            if w.is_window_active() && s.look.backdrop == "glass" && s.glass.is_none() {
+                s.apply_material(w, cx);
+            }
             if !w.is_window_active() && !s.manual() {
                 s.flush(cx)
             }
             cx.notify()
         })
         .detach();
-        cx.observe_window_appearance(w, |_, _, cx| cx.notify())
-            .detach();
+        cx.observe_window_appearance(w, |s, w, cx| {
+            s.apply_material(w, cx);
+            cx.notify()
+        })
+        .detach();
         app.send(Job::Load);
-        app.launch(launch, true, cx);
+        app.launch(launch, true, w, cx);
         app
     }
-    fn launch(&mut self, l: Launch, initial: bool, cx: &mut Context<Self>) {
+    fn launch(&mut self, l: Launch, initial: bool, w: &mut Window, cx: &mut Context<Self>) {
         if self.busy == Busy::Stopping {
             return;
         }
         if let Some(pid) = l.owner {
             windows::watch_owner(pid)
         }
+        if let Some(path) = l.look_path {
+            self.follow_look(path, w, cx);
+        }
         if self.settings.theme == Theme::Auto
             && self.look.theme.is_none()
             && let Some(theme) = l.theme
         {
-            self.theme = theme
+            self.theme = theme;
+            self.apply_material(w, cx);
         }
         if l.request == Request::Toggle && !initial && self.native.visible() {
             self.hide(cx);
@@ -298,7 +313,15 @@ impl Notes {
                     Request::Resident | Request::Quit | Request::Uninstall | Request::Restart(_)
                 ))
         {
-            self.native.show(true)
+            self.native.show(true);
+        }
+        if (initial && l.request != Request::Resident)
+            || (!initial
+                && self.native.visible()
+                && self.glass.is_none()
+                && self.look.backdrop == "glass")
+        {
+            self.apply_material(w, cx);
         }
         match l.request {
             Request::Create(t) => self.queue(Action::Create(t), cx),
@@ -352,6 +375,7 @@ impl Notes {
             self.flush(cx)
         }
         self.persist();
+        self.glass = None;
         self.native.show(false)
     }
     fn queue(&mut self, a: Action, cx: &mut Context<Self>) {

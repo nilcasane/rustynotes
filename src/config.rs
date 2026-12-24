@@ -111,23 +111,14 @@ pub fn load(home: &Path) -> Result<(Settings, Session), String> {
     Ok((settings, session))
 }
 
-#[derive(Default)]
-pub struct Look {
-    pub theme: Option<Theme>,
-    pub accent: Option<u32>,
-    pub backdrop: String,
-    pub font: Option<String>,
-    pub reduce_motion: bool,
-    pub colors: toml::Table,
-    pub scale: f32,
-}
 pub fn color(value: &toml::Value) -> Option<u32> {
     let s = value.as_str()?.trim().trim_start_matches('#');
     (s.len() == 6)
         .then(|| u32::from_str_radix(s, 16).ok())
         .flatten()
 }
-pub fn rusty_look() -> Look {
+/// Compatibility with older RustyFiles versions that predate look.json.
+pub fn legacy_look() -> crate::look::Look {
     let dir = env::var_os("RUSTYFILES_CONFIG_DIR")
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)
@@ -156,14 +147,15 @@ pub fn rusty_look() -> Look {
         .unwrap_or(100)
         .clamp(75, 125) as f32
         / 100.;
-    Look {
+    crate::look::Look {
         theme: t.get("theme").and_then(|v| v.clone().try_into().ok()),
         accent: t.get("accent_color").and_then(color),
         backdrop: str_of("backdrop").into(),
         font: Some(str_of("font").into()).filter(|s: &String| !s.is_empty()),
         reduce_motion: str_of("animations") == "off",
-        colors,
+        legacy: colors,
         scale,
+        ..Default::default()
     }
 }
 
@@ -188,6 +180,7 @@ pub struct Launch {
     pub request: Request,
     pub theme: Option<Theme>,
     pub owner: Option<u32>,
+    pub look_path: Option<PathBuf>,
 }
 
 pub fn parse(args: Vec<String>) -> Result<Launch, String> {
@@ -266,7 +259,13 @@ pub fn parse_at(args: Vec<String>, cwd: &Path) -> Result<Launch, String> {
                 }
                 Request::Files(paths)
             }
-            _ => return Err(format!("Unknown option {arg}")),
+            // Future RustyFiles flags must not open their value as a document.
+            _ => {
+                if !arg.contains('=') {
+                    args.next_if(|v| !v.starts_with('-'));
+                }
+                continue;
+            }
         };
         if action.replace(cmd).is_some() {
             return Err("Choose one command".into());
@@ -307,6 +306,18 @@ mod tests {
             Request::Files(vec![cwd.join(r"data\a.csv")])
         );
     }
+    #[test]
+    fn unknown_host_flags_are_ignored() {
+        let l = parse(
+            ["--future", "on", "--other=42", "--theme", "dark"]
+                .map(String::from)
+                .to_vec(),
+        )
+        .unwrap();
+        assert_eq!(l.request, Request::Show);
+        assert_eq!(l.theme, Some(Theme::Dark));
+    }
+
     #[test]
     fn host_and_cli() {
         let l = parse(

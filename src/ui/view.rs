@@ -8,6 +8,7 @@ use std::ops::Range;
 #[derive(Clone, Copy)]
 struct Palette {
     bg: Hsla,
+    content: Hsla,
     rail: Hsla,
     panel: Hsla,
     text: Hsla,
@@ -20,21 +21,28 @@ struct Palette {
 
 impl Palette {
     fn new(app: &Notes, w: &Window) -> Self {
-        let dark = match app.theme {
-            Theme::Light => false,
-            Theme::Black | Theme::Dark => true,
-            _ => matches!(
-                w.appearance(),
-                WindowAppearance::Dark | WindowAppearance::VibrantDark
-            ),
+        let dark = app.dark(w);
+        let colors = app.look.legacy.get(if dark { "dark" } else { "light" });
+        let host = |key: &str| -> Option<Hsla> {
+            if app.look.theme != Some(app.theme) {
+                return None;
+            }
+            app.look.colors.get(key).map(|&v| rgba(v).into())
         };
-        let colors = app.look.colors.get(if dark { "dark" } else { "light" });
         let get = |key: &str, default: u32| -> Hsla {
-            rgb(colors
-                .and_then(|t| t.get(key))
-                .and_then(color)
-                .unwrap_or(default))
-            .into()
+            host(key).unwrap_or_else(|| {
+                let old = match key {
+                    "window" => "window_bg",
+                    "sidebar" => "sidebar_bg",
+                    "card" => "card_bg",
+                    _ => key,
+                };
+                rgb(colors
+                    .and_then(|t| t.get(old))
+                    .and_then(color)
+                    .unwrap_or(default))
+                .into()
+            })
         };
         let base = if app.theme == Theme::Black {
             0x000000
@@ -43,7 +51,20 @@ impl Palette {
         } else {
             0xfcfbf8
         };
-        let bg = get("window_bg", base);
+        let mut bg = get("window", base);
+        let mut content = host("content").unwrap_or(Hsla { a: 0., ..bg });
+        if app.theme == Theme::Black {
+            bg = rgb(0).into();
+            content = bg;
+        } else if app.look.background(app.theme, app.settings.mica)
+            == WindowBackgroundAppearance::Opaque
+        {
+            bg.a = 1.;
+        } else if app.glass.as_ref().is_some_and(|g| g.ready) {
+            (bg.a, content.a) = app.look.glass.washes(dark);
+        } else if host("window").is_none() {
+            bg.a = if dark { 0.88 } else { 0.95 };
+        }
         let text = get("text", if dark { 0xf2f1ef } else { 0x26272b });
         let accent = get(
             "accent",
@@ -52,18 +73,18 @@ impl Palette {
                 .unwrap_or(if dark { 0xffc96b } else { 0xa85a09 }),
         );
         Self {
-            bg: if app.settings.mica && app.look.backdrop != "solid" {
-                bg.opacity(if dark { 0.88 } else { 0.95 })
-            } else {
-                bg
-            },
-            rail: get("sidebar_bg", if dark { 0x17181c } else { 0xf2f1ee }).opacity(0.86),
-            panel: get("card_bg", if dark { 0x2d2e33 } else { 0xffffff }),
+            bg,
+            content,
+            rail: host("sidebar").unwrap_or_else(|| {
+                get("sidebar", if dark { 0x17181c } else { 0xf2f1ee }).opacity(0.86)
+            }),
+            panel: get("card", if dark { 0x2d2e33 } else { 0xffffff }),
             text,
             muted: get("text_secondary", if dark { 0xaaaab3 } else { 0x6a6b71 }),
             accent,
-            hover: text.opacity(0.075),
-            selected: accent.opacity(if dark { 0.16 } else { 0.12 }),
+            hover: host("hover").unwrap_or_else(|| text.opacity(0.075)),
+            selected: host("selection")
+                .unwrap_or_else(|| accent.opacity(if dark { 0.16 } else { 0.12 })),
             danger: get("danger", if dark { 0xff9990 } else { 0xb8312a }),
         }
     }
@@ -133,7 +154,7 @@ fn styled(
             highlights.push((
                 a..b,
                 HighlightStyle {
-                    background_color: Some(p.accent.opacity(0.32)),
+                    background_color: Some(p.selected),
                     ..h
                 },
             ));
@@ -292,7 +313,7 @@ impl Notes {
                     .line_height(px(26. * self.look.scale))
             })
             .when(!body, |d| {
-                d.text_size(px(14.))
+                d.text_size(px(14. * self.look.scale))
                     .line_height(px(24.))
                     .whitespace_nowrap()
                     .overflow_hidden()
@@ -398,14 +419,15 @@ impl Notes {
                         } else {
                             app.active == Some(index)
                         };
-                        div().h(px(63.)).child(
+                        let height = 60. + 36. * (app.look.scale - 1.).max(0.);
+                        div().h(px(height + 3.)).child(
                             div()
                                 .id(("note", i))
                                 .rounded(px(9.))
                                 .p(px(9.))
                                 .border_1()
                                 .border_color(p.accent.opacity(0.))
-                                .h(px(60.))
+                                .h(px(height))
                                 .cursor_pointer()
                                 .when(chosen, |d| d.bg(p.selected))
                                 .when(chosen && app.sidebar_focused, |d| d.border_color(p.accent))
@@ -419,7 +441,7 @@ impl Notes {
                                 .child(
                                     div()
                                         .mt(px(3.))
-                                        .text_size(px(12.))
+                                        .text_size(px(12. * app.look.scale))
                                         .truncate()
                                         .text_color(p.muted)
                                         .child(if note.external {
@@ -528,7 +550,12 @@ impl Notes {
                         .hover(move |d| d.bg(p.hover))
                         .when(cmd == Cmd::Delete, |d| d.text_color(p.danger))
                         .child(label)
-                        .child(div().text_size(px(12.)).text_color(p.muted).child(key))
+                        .child(
+                            div()
+                                .text_size(px(12. * self.look.scale))
+                                .text_color(p.muted)
+                                .child(key),
+                        )
                         .on_click(cx.listener(move |s, _, _, cx| s.run(cmd, cx))),
                 )
             }
@@ -540,7 +567,7 @@ impl Notes {
             card = card.p(px(18.)).gap(px(14.)).child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(16.))
+                    .text_size(px(16. * self.look.scale))
                     .child(if confirm {
                         "Save changes before continuing?"
                     } else if find {
@@ -696,7 +723,7 @@ impl Render for Notes {
             .overflow_hidden()
             .bg(p.bg)
             .font_family(self.look.font.clone().unwrap_or_else(|| "Segoe UI".into()))
-            .text_size(px(13.))
+            .text_size(px(13. * self.look.scale))
             .text_color(p.text)
             .track_focus(&self.focus)
             .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| s.open_paths(paths.paths(), cx)))
@@ -714,6 +741,8 @@ impl Render for Notes {
         let write = self.editor(true, p, w, cx);
         let editor = div()
             .id("editor")
+            .bg(p.content)
+            .rounded(px(10.))
             .flex_1()
             .min_w_0()
             .h_full()
@@ -755,7 +784,7 @@ impl Render for Notes {
             .min_h(px(35.))
             .px(px(19.))
             .text_color(p.muted)
-            .text_size(px(12.));
+            .text_size(px(12. * self.look.scale));
         if let Some(msg) = self.error.clone() {
             footer = footer.child(
                 div()
@@ -780,7 +809,8 @@ impl Render for Notes {
                         })
                         .child(label)
                         .when(
-                            self.current().is_some() && w.viewport_size().width >= px(450.),
+                            self.current().is_some()
+                                && w.viewport_size().width >= px(450. * self.look.scale),
                             |d| {
                                 let f = self.current().unwrap().format;
                                 d.child(format!("  ·  {}  ·  {}", f.label(), f.newline()))

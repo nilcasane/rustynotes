@@ -55,13 +55,14 @@ try {
             license = 'MIT'
             by = 'community'
             author = $Repository.Split('/')[0]
+            experimental = $true
             source = $url
             icon = "$url/releases/download/v$version/rustynotes-256.png"
             files = @{ $Arch = @{url = "$url/releases/download/v$version/$name"; sha256 = $hash; size = $size} }
             uninstall = '--uninstall'
             summary = 'A floating text editor and Markdown notes with instant search.'
-            description = 'Open plain text files anywhere or keep an autosaved library of notes in a small native window. Follows the RustyFiles theme.'
-            usage = 'Open RustyNotes, press Ctrl+Alt+N to toggle it or Ctrl+K for commands.'
+            description = 'Edit text files and Markdown in a floating window. Search an autosaved library of local notes and follow the RustyFiles appearance, including HyperGlass. RustyNotes sends no data over the network.'
+            usage = 'Press Ctrl+Alt+N to show or hide RustyNotes, Ctrl+O to open a file and Ctrl+K for commands. Press Ctrl+, to edit settings.toml. Restart RustyNotes after changing its settings.'
         }
         $entry | ConvertTo-Json -Depth 6 | Set-Content -Encoding utf8 (Join-Path $output.FullName "addons-entry-$Arch.json")
     }

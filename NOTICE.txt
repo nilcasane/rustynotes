@@ -1,8 +1,10 @@
 RustyNotes app icon background
+Copyright (c) 2026 denfry
+
+RustyFiles rf-glass and HyperGlass surface blending
+Copyright (c) 2026 Özer Güzel (gelenmedya)
 
 MIT License
-
-Copyright (c) 2026 denfry
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

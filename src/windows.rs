@@ -242,6 +242,7 @@ pub fn acquire(
             cwd: std::env::current_dir().map_err(|e| e.to_string())?,
             restart,
             uninstall,
+            look_path: crate::look::host_path(),
         })
         .map_err(|e| e.to_string())?
         .into_bytes();
@@ -288,6 +289,8 @@ struct Wire {
     restart: Option<u32>,
     #[serde(default)]
     uninstall: bool,
+    #[serde(default)]
+    look_path: Option<PathBuf>,
 }
 fn dispatch(request: Request) {
     if let Some(tx) = EVENTS.get() {
@@ -386,6 +389,9 @@ unsafe extern "system" fn subclass(
                             Request::Restart(pid)
                         };
                     }
+                    l.look_path = wire.look_path.filter(|p| {
+                        p.is_absolute() && p.file_name() == Some(OsStr::new("look.json"))
+                    });
                     return tx.try_send(l).is_ok() as isize;
                 }
             }
@@ -521,6 +527,7 @@ impl Native {
                     ShowWindow(self.hwnd, SW_SHOW);
                 }
                 SetForegroundWindow(self.hwnd);
+                rf_glass::shown(self.hwnd as isize);
             }
         }
     }
@@ -549,6 +556,104 @@ impl Drop for Native {
             DestroyIcon(self.small_icon);
         }
     }
+}
+
+/// RustyFiles atomically renames look.json into place. A directory subscription
+/// survives each replacement. The stop event also wakes an idle watcher.
+pub struct LookWatch(OwnedHandle);
+impl Drop for LookWatch {
+    fn drop(&mut self) {
+        unsafe {
+            SetEvent(self.0.as_raw_handle());
+        }
+    }
+}
+
+// A standalone launch can precede the first creation of the add-ons folder.
+// Subscribe to directory names in its parent only until that folder exists.
+fn subscribe_look_directory(dir: &Path, cancel: &OwnedHandle) -> HANDLE {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+        FindCloseChangeNotification, FindFirstChangeNotificationW,
+    };
+    let path = wide(dir);
+    let subscribe = || unsafe {
+        FindFirstChangeNotificationW(
+            path.as_ptr(),
+            0,
+            FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE,
+        )
+    };
+    let mut changes = subscribe();
+    while changes == INVALID_HANDLE_VALUE
+        && io::Error::last_os_error().kind() == io::ErrorKind::NotFound
+    {
+        let Some(parent) = dir.parent() else { break };
+        let created = unsafe {
+            FindFirstChangeNotificationW(wide(parent).as_ptr(), 0, FILE_NOTIFY_CHANGE_DIR_NAME)
+        };
+        if created == INVALID_HANDLE_VALUE {
+            break;
+        }
+        let handles = [cancel.as_raw_handle(), created];
+        let waiting = !dir.is_dir();
+        let notified = !waiting
+            || unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) }
+                == WAIT_OBJECT_0 + 1;
+        unsafe {
+            FindCloseChangeNotification(created);
+        }
+        if !notified {
+            break;
+        }
+        changes = subscribe();
+    }
+    changes
+}
+
+pub fn watch_look(
+    path: PathBuf,
+) -> io::Result<(LookWatch, async_channel::Receiver<crate::look::Look>)> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FindCloseChangeNotification, FindNextChangeNotification,
+    };
+    let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?.to_owned();
+    let stop = unsafe {
+        let event = CreateEventW(null(), 1, 0, null());
+        if event.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        OwnedHandle::from_raw_handle(event)
+    };
+    let cancel = stop.try_clone()?;
+    let (tx, rx) = async_channel::bounded(1);
+    std::thread::Builder::new()
+        .name("RustyFiles look".into())
+        .spawn(move || {
+            let changes = subscribe_look_directory(&dir, &cancel);
+            let handles = [cancel.as_raw_handle(), changes];
+            loop {
+                // Read after subscribing and rearm before reading to close both races.
+                if let Some(look) = crate::look::Look::read(&path)
+                    && tx.send_blocking(look).is_err()
+                {
+                    break;
+                }
+                if changes == INVALID_HANDLE_VALUE
+                    || unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) }
+                        != WAIT_OBJECT_0 + 1
+                    || unsafe { FindNextChangeNotification(changes) } == 0
+                {
+                    break;
+                }
+            }
+            if changes != INVALID_HANDLE_VALUE {
+                unsafe {
+                    FindCloseChangeNotification(changes);
+                }
+            }
+        })?;
+    Ok((LookWatch(stop), rx))
 }
 
 pub fn watch_owner(pid: u32) {
