@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.3
+
+- Keep tray commands and shutdown available when the editor is hidden.
+- Customize command shortcuts, restore individual defaults and switch the global shortcut off without forgetting its binding.
+- Apply preferences immediately, including the global shortcut, Windows startup and library folder.
+- Open a separate Preferences window with Ctrl+, and browse General, Appearance and Shortcuts.
+- Turn off Auto-save to keep library edits as recoverable drafts until Ctrl+S.
+- Preserve new drafts and allow a safe restart when another app prevents replacing the current session file.
+
 ## 0.1.2
 
 - Suggest new note titles from the first line and keep the chosen name after saving.

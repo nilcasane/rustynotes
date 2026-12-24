@@ -8,13 +8,13 @@ RustyNotes is an independent community add-on for [RustyFiles](https://github.co
 
 ## Install
 
-1. Use `rustynotes-0.1.2-x64.zip` on a Windows 11 x64 machine. Compare its SHA-256 with the accompanying `.zip.sha256` from a trusted source.
+1. Use `rustynotes-0.1.3-x64.zip` on a Windows 11 x64 machine. Compare its SHA-256 with the accompanying `.zip.sha256` from a trusted source.
 2. Extract the archive to a permanent folder and run `rustynotes.exe`. The local build is unsigned.
 3. Start typing. An empty workspace creates a file on the first edit. Click the title to rename it. Click the leftmost icon to show the note list.
 4. The close button closes a standalone file or hides the library. Use the tray icon or launch the executable again to bring it back. To exit, use **Ctrl+Q** or **Quit** in the tray menu.
 
 ```powershell
-$zip = 'rustynotes-0.1.2-x64.zip'
+$zip = 'rustynotes-0.1.3-x64.zip'
 if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne ((Get-Content "$zip.sha256" -Raw) -split '\s+')[0]) {
     throw 'Checksum mismatch'
 }
@@ -33,8 +33,8 @@ Use the folder button, **Ctrl+O**, drag and drop, or File Explorer's **Open with
 Open and Save As use the registered Windows file dialogs. When RustyFiles handles these dialogs, its picker can forward requests to the running desktop session. RustyNotes reads `RUSTYFILES_CONFIG_DIR` for appearance, then clears it together with `RUSTYFILES_INSTANCE` and `RUSTYFILES_MULTI_INSTANCE` in its own process so test profiles stay out of the picker. Use `RUSTYNOTES_HOME` to isolate notes during testing.
 
 - **Standalone files** stay at their original paths. Use **Ctrl+S** to write changes to the original. Switch documents or quit without a save prompt. RustyNotes reopens your files and pending drafts on the next launch. A dot beside the title marks unsaved changes in the header and sidebar. Use **Ctrl+K → Discard draft** to explicitly abandon pending changes.
-- **Library notes** are saved automatically. Use **Ctrl+N** for a new note. New notes default to plain text. Set `default_extension = "md"` to start them as Markdown. F2 can change a note's extension.
-- **New note titles** follow the first line until you press **Ctrl+S**, switch notes or quit. **F2** sets a custom name. Autosave keeps the text safe while you type. If the name already exists, RustyNotes adds a number.
+- **Library notes** are saved automatically by default. Turn off **Preferences → General → Auto-save** to keep pending edits in local recovery drafts until **Ctrl+S**. Use **Ctrl+N** for a new note. New notes default to plain text. F2 can change a note's extension.
+- **New note titles** follow the first line until you press **Ctrl+S**. With Auto-save enabled, switching notes or quitting also sets the title. **F2** sets a custom name. If the name already exists, RustyNotes adds a number.
 - **New text files** start with **Ctrl+Shift+N**. Saving opens the Windows Save As dialog. Use **Ctrl+Shift+S** to write a UTF-8 copy of a document under a different name. Saving a recognized type directly in the library makes it an autosaved note.
 
 Open accepts plain text with any extension or none, including source code, logs, CSV, JSON, XML and configuration files. The editor displays raw text. Binary documents such as DOCX, PDF and images are unsupported. Files are loaded into memory, so very large logs can be slow.
@@ -66,14 +66,18 @@ Markdown styling applies to `.md`, `.markdown`, `.mdown`, `.mkd` and `.mdx`. Hea
 | Ctrl+S, Ctrl+Shift+S | Save, Save as |
 | Ctrl+R | Reload the standalone file or the library from disk |
 | Ctrl+Shift+P | Toggle always on top |
-| Ctrl+, | Edit settings in RustyNotes |
+| Ctrl+, | Open Preferences |
 | Esc | Dismiss a dialog or hide the window |
 | Ctrl+W | Close a saved standalone file or hide the window while keeping the draft |
 | Ctrl+Q | Quit RustyNotes |
 
 ## Storage and settings
 
-New installations create `%APPDATA%\RustyNotes\settings.toml`. Existing installations keep their previous profile when the new folder is absent. Edit the active settings file, quit with **Ctrl+Q**, then relaunch. Window bounds, sidebar, pin and last note are stored separately in `session.toml`.
+Click the sliders beside Open or press **Ctrl+,** to open Preferences. Changes apply automatically and persist across launches. Changing folders leaves existing files in place. Pending drafts from the previous library stay open as standalone documents.
+
+In **Shortcuts**, click a combination to record a replacement. Press **Esc** to cancel recording. The arrow at the right of each row restores its default. The global shortcut has a separate On/Off selector that remembers the combination. While recording, pressing the current global shortcut leaves the editor visible. The shortcut table above shows the defaults.
+
+New installations store preferences in `%APPDATA%\RustyNotes\settings.toml`. Existing installations keep their previous profile when the new folder is absent. Saving in Preferences rewrites the TOML formatting and removes comments. Window bounds, sidebar, pin and last note are stored separately in `session.toml`.
 
 ```toml
 notes_dir = "Notes"
@@ -82,12 +86,13 @@ hotkey = "Ctrl+Alt+N"
 theme = "auto"
 mica = true
 startup = false
+autosave = true
 ```
 
 - A relative notes path resolves against the RustyNotes profile. An absolute path such as `'D:\Writing'` selects another directory. Changing this setting does not move your files.
-- The shortcut accepts Ctrl, Alt, Shift and Win plus a letter, digit, Space or F1–F24. Use an empty string to disable it. An unavailable shortcut produces a warning.
+- The global shortcut accepts Ctrl, Alt, Shift and Win plus a letter, digit, Space or F1–F24. Set `hotkey_enabled = false` to disable it. An unavailable shortcut produces a warning.
 - Choose `auto`, `system`, `light`, `dark` or `black`. Auto follows the RustyFiles theme, palette, accent, interface font and text size while you write. Supported materials include Mica, Mica Alt, Acrylic, Solid and HyperGlass. Black is always opaque. Set `mica = false` to disable transparency and HyperGlass.
-- Startup is opt-in. When enabled the program registers its current executable with `--resident` in the current user's Run key. Disable the option and relaunch to remove that entry. Relaunch from the new location after an update.
+- Startup is opt-in. When enabled the program registers its current executable with `--resident` in the current user's Run key. Turning it off removes the entry for this installation immediately.
 - Set `RUSTYNOTES_HOME` to isolate the entire profile for development. This also suppresses startup registration.
 
 The library indexes common text types directly inside the notes folder, including Markdown, TXT, logs, CSV, configuration and source files. The full list is in `src/document.rs` in the source checkout. Unlisted types can still be opened explicitly as standalone files. Titles hide only the final `.txt` extension. Rename and Save As show the actual filename. Unreadable notes are skipped with a warning. Subfolders are excluded. Use **Ctrl+R** after external edits.
@@ -134,13 +139,15 @@ cargo build --locked --release
 
 For a local rebuild while RustyNotes is running, use `.\scripts\rebuild.ps1`. It builds a staged executable first, then requests a safe restart. The active profile's `restart.toml` stores open paths and unsaved standalone text in plain text, including the original text for conflict detection. If the original file changed or disappeared, the draft opens as an untitled document. Saving or discarding a draft removes its recovery text on the next successful snapshot.
 
+If another application locks a previously loaded `restart.toml`, RustyNotes saves the latest session to `restart.pending.toml` in the same profile. This file takes priority at startup. The next successful save after the lock clears moves it back to `restart.toml`. Both files can contain private text while the lock lasts.
+
 The optional smoke test needs an interactive desktop. It runs the release executable in a temporary profile, exercises single-instance commands and reports launch-to-file latency, working set and idle CPU time. These measurements include the test harness and vary by machine.
 
-The package script checks the Windows version metadata and PE architecture, then compares the archived executable to the build. It creates `dist\rustynotes-0.1.2-x64.zip`, its SHA-256 file and `SHA256SUMS.txt`. Pass `-Repository owner/repository` to generate a draft catalog entry for the selected architecture. See [DESIGN.md](DESIGN.md) for the architecture and reference implementations.
+The package script checks the Windows version metadata and PE architecture, then compares the archived executable to the build. It creates `dist\rustynotes-0.1.3-x64.zip`, its SHA-256 file and `SHA256SUMS.txt`. Pass `-Repository owner/repository` to generate a draft catalog entry for the selected architecture. See [DESIGN.md](DESIGN.md) for the architecture and reference implementations.
 
 ## Publishing a release
 
-The [Windows release workflow](.github/workflows/release.yml) follows the [RustyGroups release process](https://github.com/k1rkman/rustygroups/blob/main/.github/workflows/release.yml). A manual run builds downloadable artifacts only. Pushing a tag such as `v0.1.2` that matches `Cargo.toml` triggers publication after the x64 tests and both Windows builds succeed.
+The [Windows release workflow](.github/workflows/release.yml) follows the [RustyGroups release process](https://github.com/k1rkman/rustygroups/blob/main/.github/workflows/release.yml). A manual run builds downloadable artifacts only. Pushing a tag such as `v0.1.3` that matches `Cargo.toml` triggers publication after the x64 tests and both Windows builds succeed.
 
 GitHub Actions verifies the size and SHA-256 of each ZIP and publishes the x64 and ARM64 archives, checksums, icon and combined `addons-entry.json` in a single release. Use that release's JSON for the RustyFiles catalog. Locally packaged ZIPs can have different hashes.
 

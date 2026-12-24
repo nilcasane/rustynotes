@@ -366,7 +366,7 @@ unsafe extern "system" fn subclass(
     tray_icon: usize,
 ) -> LRESULT {
     match msg {
-        WM_HOTKEY if wp == 1 => dispatch(Request::Toggle),
+        WM_HOTKEY if matches!(wp, 1 | 2) => dispatch(Request::Hotkey),
         WM_COPYDATA if lp != 0 => {
             // Windows marshals the buffer for the duration of this synchronous message.
             let data = unsafe { &*(lp as *const COPYDATASTRUCT) };
@@ -409,7 +409,7 @@ unsafe extern "system" fn subclass(
     0
 }
 
-fn hotkey(spec: &str) -> Option<(u32, u32)> {
+pub(crate) fn hotkey(spec: &str) -> Option<(u32, u32)> {
     let mut mods = MOD_NOREPEAT;
     let mut key = None;
     for part in spec.split('+') {
@@ -445,6 +445,7 @@ fn hotkey(spec: &str) -> Option<(u32, u32)> {
 
 pub struct Native {
     pub hwnd: HWND,
+    hotkey_id: i32,
     instance: Instance,
     small_icon: HICON,
 }
@@ -493,18 +494,43 @@ impl Native {
             if !spec.is_empty()
                 && !hotkey(spec).is_some_and(|(m, k)| RegisterHotKey(hwnd, 1, m, k) != 0)
             {
-                error = Some(format!("Hotkey {spec} unavailable. Edit settings.toml."))
+                error = Some(format!(
+                    "Hotkey {spec} unavailable. Open Preferences (Ctrl+,)."
+                ))
             }
         }
         Ok((
             Self {
                 hwnd,
+                hotkey_id: 1,
                 instance,
                 small_icon,
             },
             error,
         ))
     }
+    // Reserve the replacement before releasing the working shortcut.
+    pub fn reserve_hotkey(&self, spec: &str) -> Result<(), String> {
+        if spec.is_empty() {
+            return Ok(());
+        }
+        let (mods, key) = hotkey(spec).ok_or("Invalid shortcut.")?;
+        if unsafe { RegisterHotKey(self.hwnd, 3 - self.hotkey_id, mods, key) } == 0 {
+            return Err(format!("{spec} is unavailable. Try another shortcut."));
+        }
+        Ok(())
+    }
+
+    pub fn finish_hotkey(&mut self, saved: bool) {
+        let next = 3 - self.hotkey_id;
+        unsafe {
+            UnregisterHotKey(self.hwnd, if saved { self.hotkey_id } else { next });
+        }
+        if saved {
+            self.hotkey_id = next;
+        }
+    }
+
     pub fn visible(&self) -> bool {
         unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 }
     }
@@ -551,6 +577,7 @@ impl Drop for Native {
             Shell_NotifyIconW(NIM_DELETE, &notification(self.hwnd, self.small_icon));
             RemovePropW(self.hwnd, self.instance.1.as_ptr());
             UnregisterHotKey(self.hwnd, 1);
+            UnregisterHotKey(self.hwnd, 2);
             RemoveWindowSubclass(self.hwnd, Some(subclass), 1);
             SendMessageW(self.hwnd, WM_SETICON, ICON_SMALL as usize, 0);
             DestroyIcon(self.small_icon);

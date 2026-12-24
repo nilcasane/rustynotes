@@ -7,11 +7,13 @@ impl Notes {
     fn snapshot(&mut self, uninstall: bool) -> Box<Restart> {
         self.save_timer = None;
         if let Some(i) = self.active
-            && self.notes[i].external
+            && self.manual()
         {
             let n = &mut self.notes[i];
             n.draft = self.dirty.then(|| {
                 Box::new(Draft {
+                    library: !n.external,
+                    suggest_title: n.suggested.is_some(),
                     path: n.path.clone(),
                     original: (!n.scratch).then(|| n.body.clone()),
                     text: Arc::from(self.body.text.as_str()),
@@ -161,6 +163,9 @@ impl Notes {
         }
     }
     pub(super) fn manual(&self) -> bool {
+        self.external() || !self.settings.autosave
+    }
+    pub(super) fn external(&self) -> bool {
         self.current().is_some_and(|n| n.external)
     }
     pub(super) fn markdown(&self) -> bool {
@@ -218,7 +223,7 @@ impl Notes {
             .current()
             .filter(|n| !n.scratch)
             .and_then(|n| n.path.parent())
-            .unwrap_or(&self.settings.notes_dir);
+            .unwrap_or(&self.library_dir);
         let name = self.proposed_name();
         let response = cx.prompt_for_new_path(dir, Some(&name));
         cx.spawn(async move |this, cx| {
@@ -277,7 +282,7 @@ impl Notes {
     pub(super) fn save_now(&mut self, cx: &mut Context<Self>) {
         if self.current().is_some_and(|n| n.scratch) || (self.current().is_none() && !self.dirty) {
             self.save_as(cx)
-        } else if self.manual() {
+        } else if self.external() {
             self.flush(cx)
         } else {
             self.queue(Action::SaveTitle, cx)
@@ -285,7 +290,7 @@ impl Notes {
     }
     pub(super) fn can_run(&self, cmd: Cmd) -> bool {
         match cmd {
-            Cmd::Rename | Cmd::Delete => !self.manual(),
+            Cmd::Rename | Cmd::Delete => !self.external(),
             Cmd::Bold | Cmd::Italic | Cmd::Code | Cmd::Bullet | Cmd::Check | Cmd::Heading => {
                 self.markdown() || self.current().is_none_or(Note::plain_text)
             }

@@ -121,12 +121,16 @@ fn start() -> Result<(), String> {
                 unreachable!()
             };
             let (tx, events) = async_channel::unbounded();
-            let (native, error) =
-                windows::Native::install(handle.hwnd.get() as _, instance, tx, &settings.hotkey)
-                    .unwrap_or_else(|e| {
-                        windows::message(&e);
-                        std::process::exit(1)
-                    });
+            let (native, error) = windows::Native::install(
+                handle.hwnd.get() as _,
+                instance,
+                tx,
+                settings.global_key(),
+            )
+            .unwrap_or_else(|e| {
+                windows::message(&e);
+                std::process::exit(1)
+            });
             if resident && error.is_some() {
                 native.show(true)
             }

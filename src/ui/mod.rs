@@ -1,6 +1,7 @@
 mod appearance;
 mod files;
 mod input;
+mod shortcuts;
 mod view;
 
 use crate::{
@@ -35,7 +36,7 @@ impl Mode {
         matches!(self, Self::Convert(_) | Self::Discard)
     }
 }
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Cmd {
     OpenFile,
     NewText,
@@ -97,7 +98,7 @@ const COMMANDS: &[(Cmd, &str, &str)] = &[
     (Cmd::Bold, "Bold", "Ctrl+B"),
     (Cmd::Italic, "Italic", "Ctrl+I"),
     (Cmd::Code, "Code block", "Ctrl+Shift+C"),
-    (Cmd::Settings, "Edit settings", "Ctrl+,"),
+    (Cmd::Settings, "Preferences", "Ctrl+,"),
     (Cmd::Folder, "Open notes folder", ""),
     (Cmd::Reload, "Reload notes from disk", "Ctrl+R"),
     (Cmd::Delete, "Delete note", "Ctrl+Shift+D"),
@@ -106,6 +107,7 @@ const COMMANDS: &[(Cmd, &str, &str)] = &[
 ];
 
 enum Action {
+    ChangeFolder(PathBuf, store::FolderResult),
     File(PathBuf),
     Select(PathBuf, SelectionSource),
     NewText,
@@ -148,6 +150,7 @@ pub struct Notes {
     open_error: Option<String>,
     home: PathBuf,
     settings: Settings,
+    library_dir: PathBuf,
     session: Session,
     theme: Theme,
     tx: Sender<Job>,
@@ -207,6 +210,7 @@ impl Notes {
         w.focus(&focus, cx);
         native.pin(session.pinned);
         let mut app = Self {
+            library_dir: settings.notes_dir.clone(),
             caption: String::new(),
             open_error: None,
             native,
@@ -244,24 +248,31 @@ impl Notes {
             revision: 0,
             saving_revision: 0,
         };
-        cx.spawn_in(w, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             while let Ok(reply) = replies.recv().await {
-                if this
-                    .update_in(cx, |app, _, cx| app.reply(reply, cx))
-                    .is_err()
-                {
+                if this.update(cx, |app, cx| app.reply(reply, cx)).is_err() {
                     break;
                 }
             }
         })
         .detach();
-        cx.spawn_in(w, async move |this, cx| {
+        // A hidden editor can temporarily disappear from GPUI's rendered
+        // entity map. Route commands through its stable window handle.
+        let editor = w.window_handle().downcast::<Notes>().expect("notes root");
+        cx.spawn(async move |this, cx| {
             while let Ok(l) = events.recv().await {
-                if this
-                    .update_in(cx, |app, w, cx| app.launch(l, false, w, cx))
-                    .is_err()
-                {
-                    break;
+                if matches!(
+                    l.request,
+                    Request::Restart(_) | Request::Quit | Request::Uninstall
+                ) {
+                    if this
+                        .update(cx, |app, cx| app.shutdown(l.request, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                } else {
+                    let _ = editor.update(cx, |app, w, cx| app.launch(l, false, w, cx));
                 }
             }
         })
@@ -308,9 +319,33 @@ impl Notes {
         app.launch(launch, true, w, cx);
         app
     }
-    fn launch(&mut self, l: Launch, initial: bool, w: &mut Window, cx: &mut Context<Self>) {
+    fn shutdown(&mut self, request: Request, cx: &mut Context<Self>) {
+        if self.busy == Busy::Stopping
+            || matches!(request, Request::Restart(id) if id != std::process::id())
+        {
+            return;
+        }
+        self.pending.clear();
+        self.mode(Mode::Write, "");
+        if self.busy == Busy::Dialog {
+            self.busy = Busy::Ready;
+        }
+        self.queue(
+            Action::Restart {
+                uninstall: request == Request::Uninstall,
+            },
+            cx,
+        );
+    }
+    fn launch(&mut self, mut l: Launch, initial: bool, w: &mut Window, cx: &mut Context<Self>) {
         if self.busy == Busy::Stopping {
             return;
+        }
+        if l.request == Request::Hotkey {
+            if view::capture_global(cx) {
+                return;
+            }
+            l.request = Request::Toggle;
         }
         if let Some(pid) = l.owner {
             windows::watch_owner(pid)
@@ -353,21 +388,8 @@ impl Notes {
             Request::Search(q) if !self.mode.prompt() => self.mode(Mode::Search, &q),
             Request::Search(_) => {}
             Request::Preferences => self.run(Cmd::Settings, cx),
-            Request::Restart(pid) if pid != std::process::id() => return,
             Request::Restart(_) | Request::Uninstall | Request::Quit => {
-                // A pending navigation or Save As dialog must not block recovery.
-                // Let any in-flight storage operation finish first.
-                self.pending.clear();
-                self.mode(Mode::Write, "");
-                if self.busy == Busy::Dialog {
-                    self.busy = Busy::Ready;
-                }
-                self.queue(
-                    Action::Restart {
-                        uninstall: l.request == Request::Uninstall,
-                    },
-                    cx,
-                )
+                self.shutdown(l.request, cx)
             }
             _ => {}
         }
@@ -422,6 +444,13 @@ impl Notes {
     }
     fn changed(&mut self, cx: &mut Context<Self>) {
         if self.mode == Mode::Write {
+            if self.active.is_none() && !self.settings.autosave && !self.body.text.is_empty() {
+                self.notes.insert(
+                    0,
+                    Note::scratch(&self.notes, &self.settings.default_extension),
+                );
+                self.active = Some(0);
+            }
             if let Some(i) = self.active
                 && self.notes[i].suggested.is_some()
             {
@@ -475,7 +504,9 @@ impl Notes {
             // Autosave the text independently. Commit the filename only on
             // explicit save or when leaving the note, after the last write.
             if !self.dirty
-                && !self.manual()
+                && !self.external()
+                && (self.settings.autosave
+                    || matches!(self.pending.front(), Some(Action::SaveTitle)))
                 && !matches!(
                     self.pending.front(),
                     Some(Action::Rename(_) | Action::Trash | Action::Convert(_))
@@ -497,7 +528,10 @@ impl Notes {
                 self.prepare_restart(uninstall);
                 return;
             }
-            if self.manual() && (self.dirty || self.save_timer.is_some()) {
+            if self.manual()
+                && (self.dirty || self.save_timer.is_some())
+                && !matches!(self.pending.front(), Some(Action::SaveTitle))
+            {
                 self.checkpoint();
             } else if self.dirty
                 && !(self.save_failed && matches!(self.pending.front(), Some(Action::Duplicate)))
@@ -508,6 +542,9 @@ impl Notes {
             let action = self.pending.pop_front().unwrap();
             let unnamed = matches!(&action, Action::Create(t) if t.is_empty());
             let job = match action {
+                Action::ChangeFolder(path, done) => {
+                    Job::ChangeFolder(Box::new(self.settings.clone()), path, done)
+                }
                 Action::SaveAs | Action::Restart { .. } => unreachable!(),
                 Action::SaveTitle => continue,
                 Action::NewText => {
@@ -517,7 +554,7 @@ impl Notes {
                     continue;
                 }
                 Action::Close => {
-                    if self.manual() && !self.dirty {
+                    if self.external() && !self.dirty {
                         if let Some(i) = self.active {
                             self.notes.remove(i);
                         }
@@ -529,7 +566,10 @@ impl Notes {
                     continue;
                 }
                 Action::Reload => {
-                    if self.manual() && (self.dirty || self.current().is_some_and(|n| n.scratch)) {
+                    if (self.manual() && (self.dirty || self.current().is_some_and(|n| n.scratch)))
+                        || (!self.external()
+                            && self.notes.iter().any(|n| !n.external && n.draft.is_some()))
+                    {
                         self.error = Some(
                             "Draft kept. Save it or choose Discard draft before reloading.".into(),
                         );
@@ -610,6 +650,11 @@ impl Notes {
                     Job::Rename(n.clone(), name)
                 }
                 Action::Trash => {
+                    if self.dirty && self.manual() {
+                        self.error =
+                            Some("Save or discard this draft before deleting the note.".into());
+                        continue;
+                    }
                     let Some(n) = self.current() else { continue };
                     Job::Trash(n.clone())
                 }
@@ -643,6 +688,45 @@ impl Notes {
             self.busy = Busy::Ready
         }
         match r {
+            Reply::ChangedFolder(path, mut notes, warning, done) => {
+                // Keep open documents and drafts attached to their original paths.
+                let keep = self
+                    .current()
+                    .filter(|n| n.external || n.draft.is_some())
+                    .map(|n| n.path.clone());
+                for mut n in self
+                    .notes
+                    .drain(..)
+                    .filter(|n| n.external || n.draft.is_some())
+                {
+                    n.external = true;
+                    n.suggested = n.suggested.take().filter(|_| n.scratch);
+                    if let Some(draft) = n.draft.as_mut() {
+                        draft.library = false;
+                    }
+                    if let Some(i) = notes
+                        .iter()
+                        .position(|other| store::same_path(&n.path, &other.path))
+                    {
+                        if n.draft.is_some() {
+                            notes[i] = n;
+                        }
+                    } else {
+                        notes.push(n);
+                    }
+                }
+                self.library_dir = path.clone();
+                self.settings.notes_dir = path;
+                self.notes = notes;
+                let index = keep
+                    .and_then(|path| self.index_for_path(&path))
+                    .or((!self.notes.is_empty()).then_some(0));
+                self.session.last_note = None;
+                self.select(index);
+                self.error = warning;
+                self.checkpoint();
+                let _ = done.try_send(Ok(()));
+            }
             Reply::Loaded(notes, warning, snapshot) => {
                 self.dirty = false;
                 self.save_failed = false;
@@ -669,6 +753,7 @@ impl Notes {
                 self.filter();
             }
             Reply::Saved(mut n) | Reply::Created(mut n) if saving => {
+                let had_draft = self.current().is_some_and(|n| n.draft.is_some());
                 if let Some(i) = self.active {
                     // The user may have changed the first line during the write.
                     n.suggested = self.notes[i].suggested.take();
@@ -683,7 +768,7 @@ impl Notes {
                 self.dirty = self.revision != self.saving_revision
                     && self.body.text != self.current().map_or("", |n| &n.body);
                 self.save_failed = false;
-                if self.manual() {
+                if self.manual() || had_draft {
                     self.checkpoint();
                 }
                 self.filter();
@@ -769,6 +854,9 @@ impl Notes {
                     } else {
                         self.select(Some(i))
                     }
+                    if self.manual() {
+                        self.checkpoint();
+                    }
                 }
             }
             Reply::Trashed(t) => {
@@ -777,6 +865,7 @@ impl Notes {
                 self.notes.retain(|n| n.path != t);
                 self.select(self.notes.len().checked_sub(1).map(|last| index.min(last)));
                 self.sidebar_focused = focus_list && self.active.is_some();
+                self.checkpoint();
             }
             Reply::Stopped => {
                 cx.quit();
@@ -906,7 +995,7 @@ impl Notes {
                     self.mode(Mode::Delete, "")
                 }
             }
-            Cmd::Quit => self.queue(Action::Restart { uninstall: false }, cx),
+            Cmd::Quit => self.shutdown(Request::Quit, cx),
             Cmd::Discard => self.mode(Mode::Discard, ""),
             Cmd::Hide => self.hide(cx),
             Cmd::Sidebar => {
@@ -921,10 +1010,10 @@ impl Notes {
                     self.error = Some("Could not change window level".into())
                 }
             }
-            Cmd::Settings => self.queue(Action::File(self.home.join("settings.toml")), cx),
+            Cmd::Settings => cx.defer(view::open_preferences),
             Cmd::Folder => {
                 if let Err(e) = std::process::Command::new("explorer.exe")
-                    .arg(&self.settings.notes_dir)
+                    .arg(&self.library_dir)
                     .spawn()
                 {
                     self.error = Some(e.to_string())
@@ -954,7 +1043,7 @@ impl Notes {
             Mode::Discard => {
                 self.mode(Mode::Write, "");
                 if let Some(i) = self.active
-                    && self.notes[i].external
+                    && self.manual()
                 {
                     self.notes[i].draft = None;
                     if self.notes[i].scratch {

@@ -1,7 +1,7 @@
 use crate::{
     config::Session,
     document::{self, Format},
-    restart::{Draft, Restart},
+    restart::{Draft, Recovery, Restart},
 };
 use std::{
     ffi::OsStr,
@@ -20,7 +20,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 static SERIAL: AtomicU64 = AtomicU64::new(0);
-fn serial() -> String {
+pub(crate) fn serial() -> String {
     format!(
         "{}-{}-{}",
         std::process::id(),
@@ -35,7 +35,7 @@ fn serial() -> String {
 fn wide(p: &Path) -> Vec<u16> {
     p.as_os_str().encode_wide().chain([0]).collect()
 }
-fn move_file(from: &Path, to: &Path, replace: bool) -> io::Result<()> {
+pub(crate) fn move_file(from: &Path, to: &Path, replace: bool) -> io::Result<()> {
     let flags = MOVEFILE_WRITE_THROUGH
         | if replace {
             MOVEFILE_REPLACE_EXISTING
@@ -54,7 +54,7 @@ pub fn atomic(path: &Path, data: &[u8], replace: bool) -> io::Result<()> {
     atomic_checked(path, data, |tmp| move_file(tmp, path, replace))
 }
 
-fn atomic_checked(
+pub(crate) fn atomic_checked(
     path: &Path,
     data: &[u8],
     commit: impl FnOnce(&Path) -> io::Result<()>,
@@ -288,7 +288,9 @@ fn markdown_error(e: io::Error) -> io::Error {
     }
 }
 
+pub type FolderResult = async_channel::Sender<Result<(), String>>;
 pub enum Job {
+    ChangeFolder(Box<crate::config::Settings>, PathBuf, FolderResult),
     Load,
     Open(PathBuf),
     SaveAs(PathBuf, Arc<str>, Format),
@@ -303,6 +305,7 @@ pub enum Job {
     Checkpoint(Box<Restart>),
 }
 pub enum Reply {
+    ChangedFolder(PathBuf, Vec<Note>, Option<String>, FolderResult),
     Loaded(Vec<Note>, Option<String>, Option<Box<Restart>>),
     Created(Note),
     Opened(Note),
@@ -541,20 +544,47 @@ pub fn worker(
     let (tx, rx) = std::sync::mpsc::channel();
     let (out, events) = async_channel::unbounded();
     std::thread::spawn(move || {
-        let store = Store(dir);
+        let mut store = Store(dir);
         let mut initial = true;
-        let mut owns_snapshot = false;
+        let mut recovery = Recovery::default();
         let persist = |state: Session| {
             let text = toml::to_string(&state).map_err(io::Error::other)?;
             atomic(&home.join("session.toml"), text.as_bytes(), true)
         };
         for job in rx {
             let mut reply = match job {
+                Job::ChangeFolder(old, path, done) => {
+                    let next = Store(path.clone());
+                    let prepare = || -> Result<_, String> {
+                        if !path.is_dir() {
+                            return Err("Choose an available notes folder.".into());
+                        }
+                        let Reply::Loaded(notes, warning, _) =
+                            next.load().map_err(|e| e.to_string())?
+                        else {
+                            unreachable!()
+                        };
+                        let mut settings = (*old).clone();
+                        settings.notes_dir = path.clone();
+                        crate::config::save_preferences(&home, &old, &settings)?;
+                        Ok((notes, warning))
+                    };
+                    match prepare() {
+                        Ok((notes, warning)) => {
+                            store = next;
+                            Reply::ChangedFolder(path, notes, warning, done)
+                        }
+                        Err(e) => {
+                            let _ = done.try_send(Err(e.clone()));
+                            Reply::Failed(e)
+                        }
+                    }
+                }
                 Job::State(state) => match persist(state) {
                     Ok(()) => continue,
                     Err(e) => Reply::StateError(e.to_string()),
                 },
-                Job::Restart(session, snapshot) => match snapshot.save(&home, owns_snapshot) {
+                Job::Restart(session, snapshot) => match recovery.save(&home, &snapshot) {
                     Ok(()) => {
                         // Window geometry is secondary to recovering the user's work.
                         let _ = persist(session);
@@ -563,11 +593,8 @@ pub fn worker(
                     }
                     Err(e) => Reply::Failed(format!("Could not save your work for restart: {e}")),
                 },
-                Job::Checkpoint(snapshot) => match snapshot.save(&home, owns_snapshot) {
-                    Ok(()) => {
-                        owns_snapshot = true;
-                        continue;
-                    }
+                Job::Checkpoint(snapshot) => match recovery.save(&home, &snapshot) {
+                    Ok(()) => continue,
                     Err(e) => Reply::StateError(format!("Could not preserve drafts: {e}")),
                 },
                 j => store
@@ -576,26 +603,9 @@ pub fn worker(
             };
             if initial && let Reply::Loaded(notes, warning, snapshot) = &mut reply {
                 initial = false;
-                match Restart::load(&home, &store, notes, warning) {
-                    Ok(state) => {
-                        owns_snapshot = state.is_some();
-                        *snapshot = state;
-                    }
-                    Err(e) => {
-                        // Never overwrite unreadable recovery data. Quarantine malformed
-                        // snapshots so a new session can still save and close normally.
-                        let backup = format!("restart-{}.toml", serial());
-                        *warning = Some(
-                            if e.kind() == io::ErrorKind::InvalidData
-                                && move_file(&home.join("restart.toml"), &home.join(&backup), false)
-                                    .is_ok()
-                            {
-                                format!("Unreadable session preserved in {backup}")
-                            } else {
-                                format!("Could not read restart.toml: {e}")
-                            },
-                        );
-                    }
+                match recovery.load(&home, &store, notes, warning) {
+                    Ok(state) => *snapshot = state,
+                    Err(e) => *warning = Some(e.to_string()),
                 }
             }
             if out.send_blocking(reply).is_err() {

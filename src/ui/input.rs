@@ -82,37 +82,6 @@ impl Notes {
             self.notify_input(false, w, cx)
         }
     }
-    fn shortcut(&self, key: &str, m: Modifiers) -> Option<Cmd> {
-        if m.alt || m.platform {
-            return None;
-        }
-        Some(match (m.control, m.shift, key) {
-            (true, false, "k") => Cmd::Palette,
-            (true, false, "n") => Cmd::New,
-            (true, true, "n") => Cmd::NewText,
-            (true, false, "o") => Cmd::OpenFile,
-            (true, false, "s") => Cmd::Save,
-            (true, true, "s") => Cmd::SaveAs,
-            (true, false, "r") => Cmd::Reload,
-            (true, false, "p") => Cmd::Search,
-            (true, false, "f") => Cmd::Find,
-            (true, true, "p") => Cmd::Pin,
-            (false, false, "f2") => Cmd::Rename,
-            (true, false, "d") => Cmd::Duplicate,
-            (true, true, "d") => Cmd::Delete,
-            (true, false, "\\") => Cmd::Sidebar,
-            (true, false, "q") => Cmd::Quit,
-            (true, false, "w") => Cmd::Close,
-            (true, false, ",") => Cmd::Settings,
-            (true, false, "enter") if self.mode == Mode::Write => Cmd::Check,
-            (true, false, "1") if self.mode == Mode::Write => Cmd::Heading,
-            (true, true, "l") if self.mode == Mode::Write => Cmd::Bullet,
-            (true, false, "b") if self.mode == Mode::Write => Cmd::Bold,
-            (true, false, "i") if self.mode == Mode::Write => Cmd::Italic,
-            (true, true, "c") if self.mode == Mode::Write => Cmd::Code,
-            _ => return None,
-        })
-    }
     pub(super) fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let key = e.keystroke.key.as_str();
         let m = e.keystroke.modifiers;
@@ -166,18 +135,25 @@ impl Notes {
             match key {
                 "escape" => self.cancel(cx),
                 "enter" if !e.is_held => self.accept(cx),
-                "q" if m.control => {
+                _ if self.shortcut(key, m) == Some(Cmd::Quit) => {
                     self.mode(Mode::Write, "");
                     self.run(Cmd::Quit, cx);
                 }
                 _ => {}
             }
-        } else if key == "f3" && matches!(self.mode, Mode::Find | Mode::Write) {
+        } else if key == "f3"
+            && !m.control
+            && !m.alt
+            && !m.platform
+            && matches!(self.mode, Mode::Find | Mode::Write)
+        {
             self.find(m.shift)
         } else if key == "escape" {
             if self.error.take().is_none() {
                 if self.mode == Mode::Write {
-                    self.hide(cx)
+                    if self.shortcut(key, m) == Some(Cmd::Hide) {
+                        self.hide(cx)
+                    }
                 } else {
                     self.mode(Mode::Write, "")
                 }

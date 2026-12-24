@@ -1,0 +1,146 @@
+use super::*;
+
+pub(super) fn commands() -> impl Iterator<Item = (Cmd, &'static str, &'static str)> {
+    COMMANDS
+        .iter()
+        .copied()
+        .chain([(Cmd::Palette, "Command palette", "Ctrl+K")])
+}
+
+impl Cmd {
+    fn binding(self) -> (&'static str, &'static str) {
+        commands()
+            .find(|&(cmd, _, _)| cmd == self)
+            .map(|(_, label, key)| (label, key))
+            .unwrap_or_default()
+    }
+
+    pub(super) fn key(self, settings: &Settings) -> &str {
+        let (label, default) = self.binding();
+        settings
+            .shortcuts
+            .get(label)
+            .map_or(default, String::as_str)
+    }
+}
+
+pub(super) fn chord(key: &str, m: Modifiers) -> Option<String> {
+    let function = key
+        .strip_prefix('f')
+        .and_then(|n| n.parse::<u8>().ok())
+        .is_some_and(|n| (1..=24).contains(&n));
+    if !(function || m.control || m.alt || m.platform) {
+        return None;
+    }
+    let mut spec = String::new();
+    for (down, label) in [
+        (m.control, "Ctrl+"),
+        (m.alt, "Alt+"),
+        (m.shift, "Shift+"),
+        (m.platform, "Win+"),
+    ] {
+        if down {
+            spec.push_str(label);
+        }
+    }
+    match key {
+        "enter" => spec.push_str("Enter"),
+        "space" | " " => spec.push_str("Space"),
+        k if function || (k.len() == 1 && k != "+") => spec.push_str(&k.to_ascii_uppercase()),
+        _ => return None,
+    }
+    Some(spec)
+}
+
+fn same(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+        || windows::hotkey(a).is_some_and(|key| Some(key) == windows::hotkey(b))
+}
+
+pub(super) fn assign(
+    settings: &mut Settings,
+    target: Option<Cmd>,
+    key: Option<String>,
+) -> Result<(), String> {
+    let default = target.map_or("Ctrl+Alt+N", |cmd| cmd.binding().1);
+    let name = key.as_deref().unwrap_or(default);
+    if !name.is_empty() {
+        if matches!(
+            name,
+            "Ctrl+A"
+                | "Ctrl+C"
+                | "Ctrl+V"
+                | "Ctrl+X"
+                | "Ctrl+Y"
+                | "Ctrl+Z"
+                | "Ctrl+Shift+Z"
+                | "F3"
+                | "Shift+F3"
+                | "Alt+F4"
+        ) {
+            return Err("Reserved for editing or window controls.".into());
+        }
+        if target.is_some() && same(settings.global_key(), name) {
+            return Err("Already used by the global shortcut.".into());
+        }
+        if (target.is_some() || settings.hotkey_enabled)
+            && let Some((_, label, _)) =
+                commands().find(|&(cmd, _, _)| Some(cmd) != target && same(cmd.key(settings), name))
+        {
+            return Err(format!("Already used by {label}."));
+        }
+    }
+    match target {
+        Some(cmd) => {
+            let label = cmd.binding().0;
+            if name == default {
+                settings.shortcuts.remove(label);
+            } else {
+                settings.shortcuts.insert(label.into(), name.into());
+            }
+        }
+        None => settings.hotkey = name.into(),
+    }
+    Ok(())
+}
+
+impl Notes {
+    pub(super) fn shortcut(&self, key: &str, m: Modifiers) -> Option<Cmd> {
+        let spec = if key == "escape" && m == Modifiers::default() {
+            "Esc".into()
+        } else {
+            chord(key, m)?
+        };
+        commands().find_map(|(cmd, label, default)| {
+            if self.mode != Mode::Write
+                && matches!(
+                    cmd,
+                    Cmd::Check | Cmd::Heading | Cmd::Bullet | Cmd::Bold | Cmd::Italic | Cmd::Code
+                )
+            {
+                return None;
+            }
+            let key = self
+                .settings
+                .shortcuts
+                .get(label)
+                .map_or(default, String::as_str);
+            key.eq_ignore_ascii_case(&spec).then_some(cmd)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cmd, Settings, assign};
+    #[test]
+    fn shortcut_overrides_reset_and_reject_duplicates() {
+        let mut settings = Settings::default();
+        assert!(assign(&mut settings, Some(Cmd::Save), Some("Ctrl+O".into())).is_err());
+        assert!(assign(&mut settings, Some(Cmd::Save), Some("Ctrl+Alt+N".into())).is_err());
+        assign(&mut settings, Some(Cmd::Save), Some("F7".into())).unwrap();
+        assert_eq!(Cmd::Save.key(&settings), "F7");
+        assign(&mut settings, Some(Cmd::Save), None).unwrap();
+        assert_eq!(Cmd::Save.key(&settings), "Ctrl+S");
+    }
+}

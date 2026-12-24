@@ -1,8 +1,10 @@
 use super::*;
+mod preferences;
 use crate::{
     config::color,
     markdown::{self, Kind},
 };
+pub(super) use preferences::{capture_global, open_preferences};
 use std::ops::Range;
 
 #[derive(Clone, Copy)]
@@ -103,7 +105,17 @@ fn icon(name: &str) -> Svg {
         "close" => "M6 6L18 18M6 18L18 6",
         "search" => "M17 10A7 7 0 1 1 3 10A7 7 0 1 1 17 10M15 15L21 21",
         "menu" => "M4 12H4.4M11.8 12H12.2M19.6 12H20",
+        "preferences" => {
+            "M3 7H6M12 7H21M3 17H12M18 17H21M6 7A3 3 0 1 0 12 7A3 3 0 1 0 6 7M12 17A3 3 0 1 0 18 17A3 3 0 1 0 12 17"
+        }
         "check" => "M4 12L9 17L20 6",
+        "reset" => {
+            "M3 4V10H9M3 10C4 6 7.5 3.5 12 3.5C17 3.5 21 7.3 21 12.2C21 17 17 21 12 21C8.5 21 5.5 19 4 16"
+        }
+        "theme" => "M12 2A10 10 0 1 0 12 22A10 10 0 1 0 12 2M12 2V22M15 5V19M18 7V17",
+        "keyboard" => {
+            "M3 5H21V19H3ZM6 9H7M10 9H11M14 9H15M18 9H18.1M6 12H7M10 12H11M14 12H15M18 12H18.1M8 15H16"
+        }
         _ => "M6 3H18Q20 3 20 5V15L14 21H6Q4 21 4 19V5Q4 3 6 3ZM14 21V15H20M8 8H16M8 12H13",
     };
     let width = if name == "menu" { 3.2 } else { 1.7 };
@@ -180,10 +192,10 @@ fn styled(
         .with_font_family_overrides(fonts)
 }
 
-struct Hint(Palette, &'static str, &'static str);
+struct Hint(Palette, &'static str, SharedString);
 impl Render for Hint {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let Self(p, label, keys) = *self;
+        let Self(p, label, ref keys) = *self;
         div()
             .flex()
             .items_center()
@@ -199,7 +211,7 @@ impl Render for Hint {
             .text_size(px(12.))
             .child(label)
             .when(!keys.is_empty(), |d| {
-                d.child(div().text_color(p.muted).child(keys))
+                d.child(div().text_color(p.muted).child(keys.clone()))
             })
     }
 }
@@ -209,19 +221,19 @@ fn hint(
     label: &'static str,
     keys: &'static str,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView {
-    move |_, cx| cx.new(|_| Hint(p, label, keys)).into()
+    move |_, cx| cx.new(|_| Hint(p, label, keys.into())).into()
 }
 
-fn action_hint(p: Palette, cmd: Cmd, active: bool) -> impl Fn(&mut Window, &mut App) -> AnyView {
-    // The palette does not list its own open command.
-    let (label, keys) = if cmd == Cmd::Palette {
-        ("Command palette", "Ctrl+K")
-    } else {
-        COMMANDS
-            .iter()
-            .find(|(c, _, _)| *c == cmd)
-            .map_or(("RustyNotes", ""), |&(_, label, keys)| (label, keys))
-    };
+fn action_hint(
+    settings: &Settings,
+    p: Palette,
+    cmd: Cmd,
+    active: bool,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + use<> {
+    let label = shortcuts::commands()
+        .find(|&(c, _, _)| c == cmd)
+        .map_or("RustyNotes", |(_, label, _)| label);
+    let keys = SharedString::from(cmd.key(settings).to_owned());
     let label = match cmd {
         Cmd::Pin if active => "Unpin window",
         Cmd::Pin => "Keep on top",
@@ -229,7 +241,7 @@ fn action_hint(p: Palette, cmd: Cmd, active: bool) -> impl Fn(&mut Window, &mut 
         Cmd::Sidebar => "Show sidebar",
         _ => label,
     };
-    hint(p, label, keys)
+    move |_, cx| cx.new(|_| Hint(p, label, keys.clone())).into()
 }
 
 fn pending_dot(p: Palette) -> Div {
@@ -251,7 +263,7 @@ impl Notes {
     ) -> Stateful<Div> {
         div()
             .id(id)
-            .tooltip(action_hint(p, cmd, active))
+            .tooltip(action_hint(&self.settings, p, cmd, active))
             .size(px(30.))
             .rounded(px(8.))
             .flex()
@@ -265,7 +277,7 @@ impl Notes {
             .on_click(cx.listener(move |s, _, _, cx| s.run(cmd, cx)))
     }
     fn header(&self, name: String, p: Palette, cx: &Context<Self>) -> Div {
-        let title_action = if self.manual() {
+        let title_action = if self.external() {
             Cmd::SaveAs
         } else {
             Cmd::Rename
@@ -280,6 +292,7 @@ impl Notes {
             .child(self.button("sidebar", Cmd::Sidebar, self.session.sidebar, p, cx))
             .child(self.button("new", Cmd::New, false, p, cx))
             .child(self.button("open", Cmd::OpenFile, false, p, cx))
+            .child(self.button("preferences", Cmd::Settings, false, p, cx))
             .child(
                 div()
                     .h_full()
@@ -289,8 +302,8 @@ impl Notes {
             .child(
                 div()
                     .id("title")
-                    .tooltip(action_hint(p, title_action, false))
-                    .max_w(relative(0.36))
+                    .tooltip(action_hint(&self.settings, p, title_action, false))
+                    .max_w(relative(0.29))
                     .px(px(10.))
                     .py(px(5.))
                     .rounded(px(7.))
@@ -423,7 +436,7 @@ impl Notes {
         let searching = self.mode == Mode::Search;
         let mut field = div()
             .id("search")
-            .tooltip(action_hint(p, Cmd::Search, false))
+            .tooltip(action_hint(&self.settings, p, Cmd::Search, false))
             .flex()
             .items_center()
             .gap(px(7.))
@@ -606,7 +619,8 @@ impl Notes {
                 )
             }
             for (i, &which) in self.results.iter().enumerate() {
-                let (cmd, label, key) = COMMANDS[which];
+                let (cmd, label, _) = COMMANDS[which];
+                let key = cmd.key(&self.settings).to_owned();
                 list = list.child(
                     div()
                         .id(("command", which))
@@ -813,8 +827,8 @@ impl Render for Notes {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|s, _, _, _| s.dragging = false),
-            )
-            .child(self.header(name, p, cx));
+            );
+        root = root.child(self.header(name, p, cx));
         let mut main = div().flex().flex_1().min_h_0();
         if self.session.sidebar || self.mode == Mode::Search {
             main = main.child(self.sidebar(p, w, cx))
@@ -883,7 +897,7 @@ impl Render for Notes {
                 .child(
                     div()
                         .id("save-status")
-                        .tooltip(action_hint(p, Cmd::Save, false))
+                        .tooltip(action_hint(&self.settings, p, Cmd::Save, false))
                         .flex()
                         .items_center()
                         .gap(px(5.))
@@ -903,7 +917,7 @@ impl Render for Notes {
                 .child(
                     div()
                         .id("keys")
-                        .tooltip(action_hint(p, Cmd::Palette, false))
+                        .tooltip(action_hint(&self.settings, p, Cmd::Palette, false))
                         .cursor_pointer()
                         .flex()
                         .items_center()
@@ -916,7 +930,7 @@ impl Render for Notes {
                                 .px(px(5.))
                                 .py(px(2.))
                                 .bg(p.hover)
-                                .child("Ctrl K"),
+                                .child(Cmd::Palette.key(&self.settings).replace('+', " ")),
                         )
                         .on_click(cx.listener(|s, _, _, cx| s.run(Cmd::Palette, cx))),
                 )

@@ -15,15 +15,27 @@ pub enum Theme {
     Black,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub notes_dir: PathBuf,
     pub default_extension: String,
     pub hotkey: String,
+    pub hotkey_enabled: bool,
+    pub shortcuts: std::collections::BTreeMap<String, String>,
     pub theme: Theme,
     pub mica: bool,
     pub startup: bool,
+    pub autosave: bool,
+}
+impl Settings {
+    pub fn global_key(&self) -> &str {
+        if self.hotkey_enabled {
+            &self.hotkey
+        } else {
+            ""
+        }
+    }
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -31,9 +43,12 @@ impl Default for Settings {
             notes_dir: "Notes".into(),
             default_extension: "txt".into(),
             hotkey: "Ctrl+Alt+N".into(),
+            hotkey_enabled: true,
+            shortcuts: Default::default(),
             theme: Theme::Auto,
             mica: true,
             startup: false,
+            autosave: true,
         }
     }
 }
@@ -78,7 +93,7 @@ pub fn home() -> Result<PathBuf, String> {
 pub fn load(home: &Path) -> Result<(Settings, Session), String> {
     fs::create_dir_all(home).map_err(|e| e.to_string())?;
     let path = home.join("settings.toml");
-    let mut settings: Settings = match fs::read_to_string(&path) {
+    let settings: Settings = match fs::read_to_string(&path) {
         Ok(s) => toml::from_str(&s).map_err(|e| format!("{}: {e}", path.display()))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let defaults = Settings::default();
@@ -92,6 +107,19 @@ pub fn load(home: &Path) -> Result<(Settings, Session), String> {
         }
         Err(e) => return Err(e.to_string()),
     };
+    let settings = normalize(home, settings)?;
+    let session = fs::read_to_string(home.join("session.toml"))
+        .ok()
+        .and_then(|s| toml::from_str(&s).ok())
+        .unwrap_or_default();
+    Ok((settings, session))
+}
+
+fn normalize(home: &Path, mut settings: Settings) -> Result<Settings, String> {
+    if settings.hotkey.is_empty() {
+        settings.hotkey_enabled = false;
+        settings.hotkey = Settings::default().hotkey;
+    }
     if settings.notes_dir.as_os_str().is_empty() {
         return Err("Specify a notes_dir in settings.toml".into());
     }
@@ -104,11 +132,64 @@ pub fn load(home: &Path) -> Result<(Settings, Session), String> {
     if !matches!(settings.default_extension.as_str(), "md" | "txt") {
         return Err("default_extension must be md or txt".into());
     }
-    let session = fs::read_to_string(home.join("session.toml"))
-        .ok()
-        .and_then(|s| toml::from_str(&s).ok())
-        .unwrap_or_default();
-    Ok((settings, session))
+    Ok(settings)
+}
+
+pub fn apply_preferences(home: &Path, old: &Settings, new: &Settings) -> Result<(), String> {
+    save_preferences(home, old, new)?;
+    if old.startup != new.startup && env::var_os("RUSTYNOTES_HOME").is_none() {
+        let marker = home.join(".startup");
+        let update = || -> std::io::Result<()> {
+            if new.startup {
+                fs::write(&marker, [])?;
+                if let Err(e) = crate::windows::enable_startup(home) {
+                    let _ = fs::remove_file(&marker);
+                    return Err(e);
+                }
+            } else if marker.try_exists()?
+                && crate::windows::remove_startup(home)?
+                && let Err(e) = fs::remove_file(&marker)
+            {
+                crate::windows::enable_startup(home)?;
+                return Err(e);
+            }
+            Ok(())
+        };
+        if let Err(e) = update() {
+            save_preferences(home, new, old)?;
+            return Err(format!("Could not change Windows startup: {e}"));
+        }
+    }
+    Ok(())
+}
+
+pub fn save_preferences(home: &Path, old: &Settings, new: &Settings) -> Result<(), String> {
+    let path = home.join("settings.toml");
+    let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let mut table = text.parse::<toml::Table>().map_err(|e| e.to_string())?;
+    let disk: Settings = toml::from_str(&text).map_err(|e| e.to_string())?;
+    if normalize(home, disk)? != *old {
+        return Err("Settings changed outside RustyNotes. Reopen the app before saving.".into());
+    }
+    if new.notes_dir != old.notes_dir && !new.notes_dir.is_dir() {
+        return Err("Choose an available notes folder.".into());
+    }
+    let previous = toml::Table::try_from(old).map_err(|e| e.to_string())?;
+    for (key, value) in toml::Table::try_from(new).map_err(|e| e.to_string())? {
+        if previous.get(&key) != Some(&value)
+            || (key == "hotkey" && old.hotkey_enabled != new.hotkey_enabled)
+        {
+            table.insert(key, value);
+        }
+    }
+    let updated = toml::to_string_pretty(&table).map_err(|e| e.to_string())?;
+    crate::store::atomic_checked(&path, updated.as_bytes(), |tmp| {
+        if fs::read(&path)? != text.as_bytes() {
+            return Err(std::io::Error::other("Settings changed while saving."));
+        }
+        crate::store::move_file(tmp, &path, true)
+    })
+    .map_err(|e| e.to_string())
 }
 
 pub fn color(value: &toml::Value) -> Option<u32> {
@@ -164,6 +245,7 @@ pub enum Request {
     #[default]
     Show,
     Toggle,
+    Hotkey,
     Create(String),
     Open(String, PathBuf),
     Files(Vec<PathBuf>),
@@ -289,6 +371,28 @@ mod tests {
             crate::store::filename("Plan.md", &legacy.default_extension),
             "Plan.md"
         );
+    }
+
+    #[test]
+    fn visual_preferences_preserve_custom_fields_and_reject_stale_edits() -> Result<(), String> {
+        let home = env::temp_dir().join(format!("rustynotes-prefs-{}", crate::store::serial()));
+        fs::create_dir(&home).unwrap();
+        let path = home.join("settings.toml");
+        fs::write(&path, "notes_dir = 'Writing'\ncustom = 42\n").unwrap();
+        let (old, _) = load(&home)?;
+        let mut new = old.clone();
+        new.theme = Theme::Dark;
+        new.default_extension = "md".into();
+        save_preferences(&home, &old, &new)?;
+        assert!(load(&home)?.0 == new);
+        let text = fs::read_to_string(&path).unwrap();
+        let table = text.parse::<toml::Table>().unwrap();
+        assert_eq!(table["notes_dir"].as_str(), Some("Writing"));
+        assert_eq!(table["custom"].as_integer(), Some(42));
+        assert!(save_preferences(&home, &old, &new).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), text);
+        fs::remove_dir_all(home).unwrap();
+        Ok(())
     }
 
     #[test]
