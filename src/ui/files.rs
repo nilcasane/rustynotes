@@ -89,6 +89,8 @@ impl Notes {
     }
 
     pub(super) fn load_buffer(&mut self) {
+        self.last_editor = MarkdownView::Live;
+        self.set_view(self.settings.markdown_view);
         let draft = self.current().and_then(|n| n.draft.as_deref());
         let mut body =
             Buffer::new(draft.map_or_else(|| self.current().map_or("", |n| &n.body), |d| &d.text));
@@ -141,6 +143,7 @@ impl Notes {
     }
 
     pub(super) fn find(&mut self, previous: bool) {
+        self.edit_view();
         if self.mode == Mode::Find {
             self.find_query = self.field.text.clone();
             self.mode(Mode::Write, "")
@@ -291,7 +294,26 @@ impl Notes {
     pub(super) fn can_run(&self, cmd: Cmd) -> bool {
         match cmd {
             Cmd::Rename | Cmd::Delete => !self.external(),
-            Cmd::Bold | Cmd::Italic | Cmd::Code | Cmd::Bullet | Cmd::Check | Cmd::Heading => {
+            Cmd::Preview => self.markdown(),
+            Cmd::TableMenu | Cmd::Grid(_) => {
+                self.markdown()
+                    && self.view_mode != MarkdownView::Preview
+                    && self.document().tables.iter().any(|t| {
+                        t.contains(&self.body.text, self.body.head)
+                            && match cmd {
+                                Cmd::Grid(action) => t.allows(action, self.body.head),
+                                _ => true,
+                            }
+                    })
+            }
+            Cmd::Headings | Cmd::Heading(_) | Cmd::Code | Cmd::Check | Cmd::Bullet | Cmd::Table => {
+                (self.markdown() || self.current().is_none_or(Note::plain_text))
+                    && (!self.body.text.contains('|')
+                        || !self
+                            .document()
+                            .intersects_table(&self.body.text, self.body.selection()))
+            }
+            Cmd::Link | Cmd::Bold | Cmd::Italic => {
                 self.markdown() || self.current().is_none_or(Note::plain_text)
             }
             Cmd::Discard => self.manual() && self.dirty && self.busy == Busy::Ready,

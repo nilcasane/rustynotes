@@ -1,4 +1,5 @@
 use super::*;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 #[derive(Default)]
 struct Form {
@@ -19,8 +20,12 @@ impl Form {
 
 #[derive(Clone, Copy)]
 enum Change {
+    DefaultApps,
     Section(usize),
     AutoSave,
+    Markdown(MarkdownView),
+    HideDefaultExtension,
+    HideAllExtensions,
     Theme(Theme),
     Transparency,
     Extension(&'static str),
@@ -64,7 +69,7 @@ pub(in crate::ui) fn capture_global(cx: &mut App) -> bool {
                 return false;
             };
             s.preferences.error =
-                (target != Target::Global).then(|| "Already used by the global shortcut.".into());
+                (target != Target::Global).then(|| "Already used by the Launcher shortcut.".into());
             cx.notify();
             true
         })
@@ -78,6 +83,22 @@ struct Preferences {
     home: PathBuf,
     focus: FocusHandle,
     section: usize,
+}
+
+pub(in crate::ui) fn pin_preferences(cx: &mut App, pinned: bool) {
+    if let Some(window) = cx
+        .windows()
+        .iter()
+        .find_map(|w| w.downcast::<Preferences>())
+    {
+        let _ = window.update(cx, |_, w, _| {
+            if let Ok(handle) = HasWindowHandle::window_handle(&*w)
+                && let RawWindowHandle::Win32(handle) = handle.as_raw()
+            {
+                windows::Native::pin_window(handle.hwnd.get() as _, pinned);
+            }
+        });
+    }
 }
 
 pub(in crate::ui) fn open_preferences(cx: &mut App) {
@@ -99,7 +120,7 @@ pub(in crate::ui) fn open_preferences(cx: &mut App) {
         .flatten();
     let bounds = Bounds::centered(display, size(px(740.), px(510.)), cx);
     let options = WindowOptions {
-        kind: WindowKind::Floating,
+        kind: WindowKind::Normal,
         titlebar: Some(TitlebarOptions {
             title: Some("RustyNotes Preferences".into()),
             appears_transparent: true,
@@ -110,6 +131,15 @@ pub(in crate::ui) fn open_preferences(cx: &mut App) {
         ..Default::default()
     };
     if let Err(e) = cx.open_window_sync(options, move |w, cx| {
+        if let Ok(handle) = HasWindowHandle::window_handle(&*w)
+            && let RawWindowHandle::Win32(handle) = handle.as_raw()
+            && let Ok(notes) = owner.read(cx)
+        {
+            notes.native.apply_window_icons(handle.hwnd.get() as _);
+            if notes.session.pinned {
+                windows::Native::pin_window(handle.hwnd.get() as _, true);
+            }
+        }
         cx.new(|cx: &mut Context<Preferences>| {
             let focus = cx.focus_handle();
             w.focus(&focus, cx);
@@ -184,8 +214,20 @@ impl Preferences {
         let recording = prefs.recording;
         prefs.recording = None;
         match action {
+            Change::DefaultApps => {
+                cx.open_url("ms-settings:defaultapps?registeredAppUser=RustyNotes");
+                cx.notify();
+                return;
+            }
             Change::Section(section) => self.section = section,
             Change::AutoSave => prefs.draft.autosave = !prefs.draft.autosave,
+            Change::Markdown(view) => prefs.draft.markdown_view = view,
+            Change::HideDefaultExtension => {
+                prefs.draft.hide_default_extension = !prefs.draft.hide_default_extension
+            }
+            Change::HideAllExtensions => {
+                prefs.draft.hide_all_extensions = !prefs.draft.hide_all_extensions
+            }
             Change::Theme(t) => prefs.draft.theme = t,
             Change::Transparency => prefs.draft.mica = !prefs.draft.mica,
             Change::Extension(ext) => prefs.draft.default_extension = ext.into(),
@@ -297,6 +339,9 @@ impl Preferences {
                             };
                         }
                         let resume = draft.autosave && !editor.settings.autosave;
+                        if editor.settings.markdown_view != draft.markdown_view {
+                            editor.set_view(draft.markdown_view);
+                        }
                         editor.settings = draft.clone();
                         if appearance {
                             editor.apply_material(window, cx);
@@ -537,7 +582,7 @@ impl Render for Preferences {
         let shortcut = div()
             .flex()
             .flex_col()
-            .child(row("Global shortcut").child(toggle(
+            .child(row("Launcher shortcut").child(toggle(
                 "global-enabled",
                 Change::Enabled(!draft.hotkey_enabled),
                 draft.hotkey_enabled,
@@ -572,7 +617,12 @@ impl Render for Preferences {
             )
             .child(
                 button("folder", Change::Folder, false)
-                    .child(icon("open"))
+                    .child(
+                        icon("open")
+                            .size(px(16.))
+                            .flex_shrink_0()
+                            .text_color(p.text),
+                    )
                     .child("Choose"),
             );
 
@@ -600,10 +650,10 @@ impl Render for Preferences {
                         .flex()
                         .flex_col()
                         .gap(px(4.))
-                        .child("Auto-save")
+                        .child("Auto-save in Note folder")
                         .child(div().text_size(px(12.)).text_color(p.muted).child(
                             if draft.autosave {
-                                "Save library notes as you type.".to_owned()
+                                "Files outside this folder must be saved manually.".to_owned()
                             } else {
                                 format!("Keep drafts until you save with {}.", Cmd::Save.key(draft))
                             },
@@ -672,24 +722,35 @@ impl Render for Preferences {
         let mut content = div().flex().flex_col().w_full().flex_shrink_0().pb(px(18.));
         content = match self.section {
             0 => content
-                .child(group("General"))
-                .child(general.child(shortcut))
+                .pt(px(16.))
+                .child(
+                    general.child(shortcut).child(divider()).child(
+                        row("Default text editor").child(
+                            button("default-apps", Change::DefaultApps, false)
+                                .child("Choose in Windows…"),
+                        ),
+                    ),
+                )
                 .child(group("Notes"))
                 .child(
                     card()
-                        .child(auto)
+                        .child(row("Show all file extensions").child(toggle(
+                            "show-all-extensions",
+                            Change::HideAllExtensions,
+                            !draft.hide_all_extensions,
+                        )))
+                        .child(divider())
+                        .child(row("Show default format extension").child(toggle(
+                            "show-default-extension",
+                            Change::HideDefaultExtension,
+                            !draft.hide_default_extension,
+                        )))
                         .child(divider())
                         .child(format)
                         .child(divider())
+                        .child(auto)
+                        .child(divider())
                         .child(folder),
-                )
-                .child(
-                    div()
-                        .mt(px(9.))
-                        .px(px(3.))
-                        .text_size(px(12.))
-                        .text_color(p.muted)
-                        .child("Files opened outside the library always use manual save."),
                 ),
             1 => content
                 .child(group("Color theme"))
@@ -706,6 +767,15 @@ impl Render for Preferences {
                                 _ => "Keep this theme when Windows changes appearance.",
                             }),
                     ),
+                )
+                .child(group("Markdown"))
+                .child(
+                    card().child(row("Default view").children(MarkdownView::OPTIONS.map(
+                        |(view, label)| {
+                            button(label, Change::Markdown(view), draft.markdown_view == view)
+                                .child(label)
+                        },
+                    ))),
                 )
                 .child(group("Window"))
                 .child(card().child(row("Transparency").child(toggle(
@@ -729,7 +799,7 @@ impl Render for Preferences {
                     keys = keys.child(binding(i + 1, label, Target::Local(cmd), cmd.key(draft)));
                 }
                 content
-                    .child(group("Global"))
+                    .child(group("Launcher"))
                     .child(card().child(shortcut))
                     .child(group("In RustyNotes"))
                     .child(keys)
@@ -788,7 +858,7 @@ impl Render for Preferences {
                             .h_full()
                             .window_control_area(WindowControlArea::Drag)
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(pages[self.section].0),
+                            .when(self.section != 0, |d| d.child(pages[self.section].0)),
                     )
                     .child(
                         div()

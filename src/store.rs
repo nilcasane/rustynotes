@@ -162,17 +162,6 @@ impl Note {
     pub fn proposed_name(&self) -> &str {
         self.suggested.as_deref().unwrap_or(&self.title)
     }
-    pub fn display_title(&self) -> &str {
-        let name = self.proposed_name();
-        if self.plain_text() {
-            Path::new(name)
-                .file_stem()
-                .and_then(OsStr::to_str)
-                .unwrap_or(name)
-        } else {
-            name
-        }
-    }
     pub fn markdown(&self) -> bool {
         document::markdown(&self.path)
     }
@@ -658,9 +647,15 @@ mod tests {
             panic!()
         };
         n.suggest_from("P");
-        assert_eq!(n.display_title(), "P");
+        assert_eq!(
+            crate::config::Settings::default().display_title(n.proposed_name()),
+            "P"
+        );
         n.suggest_from("Plans\nbody");
-        assert_eq!(n.display_title(), "Plans");
+        assert_eq!(
+            crate::config::Settings::default().display_title(n.proposed_name()),
+            "Plans"
+        );
         assert_eq!(n.title, "Untitled.txt");
         let name = n.proposed_name().to_owned();
         let Reply::Renamed(old, saved) = s.run(Job::FinalizeName(n, name))? else {
@@ -687,7 +682,10 @@ mod tests {
         assert_eq!(notes.len(), 2);
         let plain = notes.into_iter().find(|n| !n.markdown()).unwrap();
         assert_eq!(plain.title, "Plan.txt");
-        assert_eq!(plain.display_title(), "Plan");
+        assert_eq!(
+            crate::config::Settings::default().display_title(plain.proposed_name()),
+            "Plan"
+        );
         assert!(s.run(Job::Rename(plain.clone(), "Plan.md".into())).is_err());
         assert_eq!(fs::read_to_string(d.join("Plan.txt"))?, "plain");
         assert!(!plain.external);
@@ -710,13 +708,19 @@ mod tests {
         let path = dir.join("a.b.TXT");
         fs::write(&path, "original")?;
         let note = store.open(&path)?;
-        assert_eq!(note.display_title(), "a.b");
+        assert_eq!(
+            crate::config::Settings::default().display_title(note.proposed_name()),
+            "a.b"
+        );
         let Reply::SavedAs(copy) =
             store.run(Job::MarkdownCopy(note.clone(), "**draft**".into()))?
         else {
             panic!()
         };
-        assert_eq!(copy.display_title(), "a.b.md");
+        assert_eq!(
+            crate::config::Settings::default().display_title(copy.proposed_name()),
+            "a.b.md"
+        );
         assert!(copy.markdown() && copy.external);
         assert!(store.run(Job::MarkdownCopy(note, "other".into())).is_err());
         assert_eq!(fs::read_to_string(&copy.path)?, "**draft**");

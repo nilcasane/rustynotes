@@ -28,7 +28,7 @@ try {
     $output = New-Item -ItemType Directory -Force -Path dist
     $name = "rustynotes-$version-$Arch.zip"
     $zip = Join-Path $output.FullName $name
-    Compress-Archive -LiteralPath $file.FullName, 'LICENSE', 'NOTICE.txt', 'README.md', 'CHANGELOG.md', 'DESIGN.md', 'rustynotes.png', 'assets' -DestinationPath $zip -Force
+    Compress-Archive -LiteralPath $file.FullName, 'scripts/install.ps1', 'LICENSE', 'NOTICE.txt', 'README.md', 'CHANGELOG.md', 'DESIGN.md', 'rustynotes.png', 'assets' -DestinationPath $zip -Force
     $archive = [IO.Compression.ZipFile]::OpenRead($zip)
     try {
         $entry = $archive.GetEntry('rustynotes.exe')

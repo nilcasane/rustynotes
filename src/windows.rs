@@ -450,6 +450,18 @@ pub struct Native {
     small_icon: HICON,
 }
 impl Native {
+    pub fn apply_window_icons(&self, window: HWND) {
+        // The resident editor owns both icons for the lifetime of Preferences.
+        for size in [ICON_BIG, ICON_SMALL] {
+            unsafe {
+                let icon = SendMessageW(self.hwnd, WM_GETICON, size as usize, 0);
+                if icon != 0 {
+                    SendMessageW(window, WM_SETICON, size as usize, icon);
+                }
+            }
+        }
+    }
+
     pub fn install(
         hwnd: HWND,
         instance: Instance,
@@ -558,9 +570,12 @@ impl Native {
         }
     }
     pub fn pin(&self, pin: bool) -> bool {
+        Self::pin_window(self.hwnd, pin)
+    }
+    pub fn pin_window(hwnd: HWND, pin: bool) -> bool {
         unsafe {
             SetWindowPos(
-                self.hwnd,
+                hwnd,
                 if pin { HWND_TOPMOST } else { HWND_NOTOPMOST },
                 0,
                 0,

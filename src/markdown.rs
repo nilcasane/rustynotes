@@ -1,4 +1,8 @@
+pub mod live;
+mod preview;
 use crate::edit::list_marker;
+pub(crate) use preview::web_url;
+pub use preview::{Block, Line, Preview};
 use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -11,6 +15,7 @@ pub enum Kind {
     Marker,
     Code,
     Done,
+    Link,
 }
 pub type Span = (Range<usize>, Kind);
 

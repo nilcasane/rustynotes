@@ -4,8 +4,9 @@ mod input;
 mod shortcuts;
 mod view;
 
+use crate::markdown::live::{Document, TableAction};
 use crate::{
-    config::{Launch, Request, Session, Settings, Theme},
+    config::{Launch, MarkdownView, Request, Session, Settings, Theme},
     edit::Buffer,
     restart::Restart,
     search,
@@ -20,6 +21,14 @@ use std::{
     time::Duration,
 };
 
+#[derive(Clone, Copy, PartialEq, Default)]
+enum Menu {
+    #[default]
+    All,
+    Blocks,
+    Headings,
+    Table,
+}
 #[derive(PartialEq, Clone, Copy)]
 enum Mode {
     Convert(Cmd),
@@ -52,11 +61,17 @@ enum Cmd {
     Sidebar,
     Pin,
     Check,
-    Heading,
+    Heading(usize),
+    Headings,
+    TableMenu,
+    Grid(TableAction),
     Bullet,
     Bold,
     Italic,
     Code,
+    Link,
+    Table,
+    Preview,
     Settings,
     Folder,
     Reload,
@@ -69,11 +84,13 @@ impl Cmd {
     fn format(self, body: &mut Buffer) {
         match self {
             Cmd::Check => body.checklist(),
-            Cmd::Heading => body.prefix("# "),
+            Cmd::Heading(level) => body.heading(level),
             Cmd::Bullet => body.prefix("- "),
             Cmd::Bold => body.wrap("**"),
             Cmd::Italic => body.wrap("*"),
             Cmd::Code => body.wrap("```"),
+            Cmd::Link => body.link(),
+            Cmd::Table => body.table(),
             _ => unreachable!("not a formatting command"),
         }
     }
@@ -93,11 +110,47 @@ const COMMANDS: &[(Cmd, &str, &str)] = &[
     (Cmd::Sidebar, "Toggle sidebar", "Ctrl+\\"),
     (Cmd::Pin, "Toggle always on top", "Ctrl+Shift+P"),
     (Cmd::Check, "Toggle checklist", "Ctrl+Enter"),
-    (Cmd::Heading, "Toggle heading", "Ctrl+1"),
+    (Cmd::Heading(1), "Heading 1", "Ctrl+1"),
+    (Cmd::Heading(2), "Heading 2", "Ctrl+2"),
+    (Cmd::Heading(3), "Heading 3", "Ctrl+3"),
+    (Cmd::Heading(4), "Heading 4", "Ctrl+4"),
+    (Cmd::Heading(5), "Heading 5", "Ctrl+5"),
+    (Cmd::Heading(6), "Heading 6", "Ctrl+6"),
+    (Cmd::Heading(0), "Paragraph", "Ctrl+0"),
     (Cmd::Bullet, "Toggle bullet list", "Ctrl+Shift+L"),
     (Cmd::Bold, "Bold", "Ctrl+B"),
     (Cmd::Italic, "Italic", "Ctrl+I"),
     (Cmd::Code, "Code block", "Ctrl+Shift+C"),
+    (Cmd::Link, "Insert link", "Ctrl+L"),
+    (Cmd::Table, "Insert table", "Ctrl+Shift+T"),
+    (Cmd::Grid(TableAction::InsertRow), "Insert row below", ""),
+    (
+        Cmd::Grid(TableAction::InsertColumn),
+        "Insert column to the right",
+        "",
+    ),
+    (
+        Cmd::Grid(TableAction::HideHeader),
+        "Remove header formatting",
+        "",
+    ),
+    (
+        Cmd::Grid(TableAction::ShowHeader),
+        "Use first row as header",
+        "",
+    ),
+    (
+        Cmd::Grid(TableAction::Promote),
+        "Use selected row as header",
+        "",
+    ),
+    (Cmd::Grid(TableAction::Left), "Align column left", ""),
+    (Cmd::Grid(TableAction::Center), "Center column", ""),
+    (Cmd::Grid(TableAction::Right), "Align column right", ""),
+    (Cmd::Grid(TableAction::DeleteRow), "Delete row", ""),
+    (Cmd::Grid(TableAction::DeleteColumn), "Delete column", ""),
+    (Cmd::Grid(TableAction::DeleteTable), "Delete table", ""),
+    (Cmd::Preview, "Toggle Markdown preview", "Ctrl+Shift+M"),
     (Cmd::Settings, "Preferences", "Ctrl+,"),
     (Cmd::Folder, "Open notes folder", ""),
     (Cmd::Reload, "Reload notes from disk", "Ctrl+R"),
@@ -164,11 +217,19 @@ pub struct Notes {
     body: Buffer,
     field: Buffer,
     mode: Mode,
+    menu: Menu,
+    menu_anchor: (Point<Pixels>, Pixels),
     focus: FocusHandle,
     results: Vec<usize>,
     cursor: usize,
     layout: Option<TextLayout>,
     dragging: bool,
+    preview: Option<view::ReadingView>,
+    view_mode: MarkdownView,
+    last_editor: MarkdownView,
+    live: view::LiveLayout,
+    live_document: std::cell::OnceCell<std::rc::Rc<Document>>,
+    sidebar_drag_offset: Option<Pixels>,
     scroll: ScrollHandle,
     list: ScrollHandle,
     note_list: UniformListScrollHandle,
@@ -232,11 +293,19 @@ impl Notes {
             body: Buffer::default(),
             field: Buffer::default(),
             mode: Mode::Write,
+            menu: Menu::All,
+            menu_anchor: (point(px(18.), px(56.)), px(28.)),
             focus,
             results: vec![],
             cursor: 0,
             layout: None,
             dragging: false,
+            preview: None,
+            view_mode: MarkdownView::Live,
+            last_editor: MarkdownView::Live,
+            live: Default::default(),
+            live_document: Default::default(),
+            sidebar_drag_offset: None,
             scroll: ScrollHandle::new(),
             list: ScrollHandle::new(),
             note_list: UniformListScrollHandle::default(),
@@ -301,6 +370,12 @@ impl Notes {
         })
         .detach();
         cx.observe_window_activation(w, |s, w, cx| {
+            if !w.is_window_active() {
+                s.end_drag(cx);
+            }
+            if w.is_window_active() && s.session.pinned {
+                cx.defer(|cx| view::pin_preferences(cx, true));
+            }
             if w.is_window_active() && s.look.backdrop == "glass" && s.glass.is_none() {
                 s.apply_material(w, cx);
             }
@@ -444,6 +519,8 @@ impl Notes {
     }
     fn changed(&mut self, cx: &mut Context<Self>) {
         if self.mode == Mode::Write {
+            self.live_document.take();
+            self.live.clear();
             if self.active.is_none() && !self.settings.autosave && !self.body.text.is_empty() {
                 self.notes.insert(
                     0,
@@ -903,7 +980,19 @@ impl Notes {
         self.mode(Mode::Write, "");
         self.persist()
     }
+    fn document(&self) -> std::rc::Rc<Document> {
+        self.live_document
+            .get_or_init(|| std::rc::Rc::new(Document::parse(&self.body.text)))
+            .clone()
+    }
+    fn open_menu(&mut self, menu: Menu) {
+        self.menu = menu;
+        self.mode(Mode::Palette, "");
+    }
     fn mode(&mut self, m: Mode, value: &str) {
+        if m != Mode::Palette {
+            self.menu = Menu::All;
+        }
         self.sidebar_focused = false;
         self.mode = m;
         self.field = Buffer::new(value);
@@ -934,12 +1023,38 @@ impl Notes {
                 let mut hits: Vec<_> = COMMANDS
                     .iter()
                     .enumerate()
+                    .filter(|(_, (cmd, _, _))| match self.menu {
+                        Menu::All => true,
+                        Menu::Headings => matches!(cmd, Cmd::Heading(_)),
+                        Menu::Table => matches!(cmd, Cmd::Grid(_)),
+                        Menu::Blocks => matches!(
+                            cmd,
+                            Cmd::Heading(_)
+                                | Cmd::Bullet
+                                | Cmd::Check
+                                | Cmd::Bold
+                                | Cmd::Italic
+                                | Cmd::Code
+                                | Cmd::Link
+                                | Cmd::Table
+                        ),
+                    })
                     .filter(|(_, (cmd, _, _))| self.can_run(*cmd))
                     .filter_map(|(i, (_, label, _))| {
                         search::score(&label.to_lowercase(), &q).map(|s| (std::cmp::Reverse(s), i))
                     })
                     .collect();
                 hits.sort_unstable();
+                if self.menu == Menu::Blocks && q.is_empty() {
+                    hits.sort_by_key(|&(_, i)| match COMMANDS[i].0 {
+                        Cmd::Heading(n) => n,
+                        Cmd::Bullet => 7,
+                        Cmd::Check => 8,
+                        Cmd::Table => 9,
+                        Cmd::Code => 10,
+                        _ => 11,
+                    });
+                }
                 hits.into_iter().map(|(_, i)| i).collect()
             }
             Mode::Search => search::matches(&self.notes, &self.field.text),
@@ -965,6 +1080,7 @@ impl Notes {
             Cmd::Save => self.save_now(cx),
             Cmd::SaveAs => self.queue(Action::SaveAs, cx),
             Cmd::Find => {
+                self.edit_view();
                 let selected = &self.body.text[self.body.selection()];
                 let query = if selected.is_empty() || selected.contains('\n') {
                     self.find_query.clone()
@@ -981,7 +1097,23 @@ impl Notes {
                 }
                 self.mode(Mode::Search, "")
             }
-            Cmd::Palette => self.mode(Mode::Palette, ""),
+            Cmd::Palette => self.open_menu(Menu::All),
+            Cmd::Headings => self.open_menu(Menu::Headings),
+            Cmd::TableMenu => self.open_menu(Menu::Table),
+            Cmd::Grid(action) => {
+                if !self.locked() {
+                    let doc = self.document();
+                    if let Some(table) = doc
+                        .tables
+                        .iter()
+                        .find(|t| t.contains(&self.body.text, self.body.head))
+                    {
+                        table.apply(&mut self.body, action);
+                        self.changed(cx);
+                        self.reveal = true;
+                    }
+                }
+            }
             Cmd::Rename => {
                 let name = self.proposed_name();
                 if self.current().is_none() && self.dirty {
@@ -1005,6 +1137,8 @@ impl Notes {
             Cmd::Pin => {
                 if self.native.pin(!self.session.pinned) {
                     self.session.pinned = !self.session.pinned;
+                    let pinned = self.session.pinned;
+                    cx.defer(move |cx| view::pin_preferences(cx, pinned));
                     self.persist()
                 } else {
                     self.error = Some("Could not change window level".into())
@@ -1019,10 +1153,30 @@ impl Notes {
                     self.error = Some(e.to_string())
                 }
             }
-            Cmd::Check | Cmd::Heading | Cmd::Bullet | Cmd::Bold | Cmd::Italic | Cmd::Code => {
+            Cmd::Preview => {
+                if self.view_mode == MarkdownView::Preview {
+                    self.edit_view();
+                } else {
+                    self.set_view(MarkdownView::Preview);
+                }
+            }
+            Cmd::Check
+            | Cmd::Heading(_)
+            | Cmd::Bullet
+            | Cmd::Bold
+            | Cmd::Italic
+            | Cmd::Code
+            | Cmd::Link
+            | Cmd::Table => {
                 if !self.locked() {
+                    self.edit_view();
                     if !self.markdown() {
                         self.mode(Mode::Convert(c), "");
+                    } else if c == Cmd::Link
+                        && let Some(link) = self.live.link(self.body.head)
+                    {
+                        self.body.select(link.url.clone());
+                        self.reveal = true;
                     } else {
                         c.format(&mut self.body);
                         self.changed(cx);

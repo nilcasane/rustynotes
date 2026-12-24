@@ -82,6 +82,57 @@ impl Buffer {
     pub fn insert(&mut self, s: &str) {
         self.replace(self.selection(), s)
     }
+    pub fn link(&mut self) {
+        let r = self.selection();
+        let text = &self.text[r.clone()];
+        let url_selected = text.starts_with("https://") || text.starts_with("http://");
+        let label = if text.is_empty() || url_selected {
+            "Link".to_owned()
+        } else {
+            text.replace('\\', "\\\\")
+                .replace('[', "\\[")
+                .replace(']', "\\]")
+        };
+        let url = if url_selected { text } else { "https://" };
+        let value = format!("[{label}]({url})");
+        let start = r.start + 1;
+        let select = if url_selected {
+            start..start + label.len()
+        } else {
+            let pos = start + label.len() + 2;
+            pos..pos + url.len()
+        };
+        self.replace(r, &value);
+        self.select(select);
+    }
+
+    pub fn table(&mut self) {
+        let r = self.selection();
+        if crate::markdown::live::Document::parse(&self.text)
+            .intersects_table(&self.text, r.clone())
+        {
+            return;
+        }
+        let mut table = String::new();
+        if r.start > 0 && !self.text[..r.start].ends_with('\n') {
+            table.push('\n');
+        }
+        table.push_str("| ");
+        let start = r.start + table.len();
+        table.push_str("Column 1 | Column 2 |\n| --- | --- |\n");
+        let selected = &self.text[r.clone()];
+        for line in selected.lines().chain(selected.is_empty().then_some("")) {
+            let (left, right) = line.split_once('\t').unwrap_or((line, ""));
+            table.push_str(&format!(
+                "| {} | {} |\n",
+                left.replace('|', "\\|"),
+                right.replace('|', "\\|")
+            ));
+        }
+        table.push('\n');
+        self.replace(r, &table);
+        self.select(start..start + "Column 1".len());
+    }
     pub fn undo(&mut self, redo: bool) {
         let Some(c) = (if redo { &mut self.redo } else { &mut self.undo }).pop() else {
             return;
@@ -115,6 +166,24 @@ impl Buffer {
         let end = start + p.len();
         self.replace(r, &format!("{open}{p}{close}"));
         self.select(start..end)
+    }
+    pub fn heading(&mut self, level: usize) {
+        let line = self.line();
+        let raw = &self.text[line.clone()];
+        let hashes = raw.bytes().take_while(|c| *c == b'#').count();
+        let old = if (1..=6).contains(&hashes) && raw[hashes..].starts_with(' ') {
+            hashes + 1
+        } else {
+            0
+        };
+        let prefix = if level == 0 || old == level + 1 {
+            String::new()
+        } else {
+            format!("{} ", "#".repeat(level))
+        };
+        let offset = self.head.saturating_sub(line.start + old);
+        self.replace(line.start..line.start + old, &prefix);
+        self.go(line.start + prefix.len() + offset, false);
     }
     pub fn prefix(&mut self, mark: &str) {
         let start = self.line().start;
@@ -215,6 +284,33 @@ mod tests {
         b.prefix("# ");
         assert_eq!(b.head, b.text.len());
     }
+    #[test]
+    fn heading_replaces_existing_level() {
+        let mut b = Buffer::new("## Cafè");
+        b.go(b.text.len(), false);
+        b.heading(6);
+        assert_eq!(b.text, "###### Cafè");
+        b.heading(0);
+        assert_eq!(b.text, "Cafè");
+        assert_eq!(b.head, b.text.len());
+    }
+    #[test]
+    fn markdown_insertions_preserve_selection_and_undo() {
+        let mut b = Buffer::new("Cafè");
+        b.select(0..b.text.len());
+        b.link();
+        assert_eq!(b.text, "[Cafè](https://)");
+        assert_eq!(&b.text[b.selection()], "https://");
+        b.undo(false);
+        assert_eq!(b.text, "Cafè");
+        b.select(0..b.text.len());
+        b.table();
+        assert!(b.text.contains("| Cafè |  |"));
+        assert_eq!(&b.text[b.selection()], "Column 1");
+        b.undo(false);
+        assert_eq!(b.text, "Cafè");
+    }
+
     #[test]
     fn unicode_edit() {
         let mut b = Buffer::new("a👋🏽é");

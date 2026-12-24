@@ -4,6 +4,24 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub const DEFAULT_HOTKEY: &str = "Win+Shift+N";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MarkdownView {
+    #[default]
+    Live,
+    Source,
+    Preview,
+}
+impl MarkdownView {
+    pub const OPTIONS: [(Self, &'static str); 3] = [
+        (Self::Live, "Live"),
+        (Self::Source, "Source"),
+        (Self::Preview, "Preview"),
+    ];
+}
+
 #[derive(Debug, Default, PartialEq, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Theme {
@@ -20,6 +38,9 @@ pub enum Theme {
 pub struct Settings {
     pub notes_dir: PathBuf,
     pub default_extension: String,
+    pub markdown_view: MarkdownView,
+    pub hide_default_extension: bool,
+    pub hide_all_extensions: bool,
     pub hotkey: String,
     pub hotkey_enabled: bool,
     pub shortcuts: std::collections::BTreeMap<String, String>,
@@ -29,6 +50,19 @@ pub struct Settings {
     pub autosave: bool,
 }
 impl Settings {
+    pub fn display_title<'a>(&self, name: &'a str) -> &'a str {
+        let path = Path::new(name);
+        if self.hide_all_extensions
+            || (self.hide_default_extension
+                && path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case(&self.default_extension)))
+        {
+            return path.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+        }
+        name
+    }
+
     pub fn global_key(&self) -> &str {
         if self.hotkey_enabled {
             &self.hotkey
@@ -42,7 +76,10 @@ impl Default for Settings {
         Self {
             notes_dir: "Notes".into(),
             default_extension: "txt".into(),
-            hotkey: "Ctrl+Alt+N".into(),
+            markdown_view: MarkdownView::Live,
+            hide_default_extension: true,
+            hide_all_extensions: false,
+            hotkey: DEFAULT_HOTKEY.into(),
             hotkey_enabled: true,
             shortcuts: Default::default(),
             theme: Theme::Auto,
@@ -59,6 +96,7 @@ pub struct Session {
     pub bounds: Option<[f32; 4]>,
     pub last_note: Option<String>,
     pub sidebar: bool,
+    pub sidebar_width: Option<f32>,
     pub pinned: bool,
 }
 
@@ -116,9 +154,17 @@ pub fn load(home: &Path) -> Result<(Settings, Session), String> {
 }
 
 fn normalize(home: &Path, mut settings: Settings) -> Result<Settings, String> {
+    if let Some(binding) = settings.shortcuts.remove("Toggle heading") {
+        settings
+            .shortcuts
+            .entry("Heading 1".into())
+            .or_insert(binding);
+    }
     if settings.hotkey.is_empty() {
         settings.hotkey_enabled = false;
-        settings.hotkey = Settings::default().hotkey;
+        settings.hotkey = DEFAULT_HOTKEY.into();
+    } else if settings.hotkey.eq_ignore_ascii_case("Shift+Win+N") {
+        settings.hotkey = DEFAULT_HOTKEY.into();
     }
     if settings.notes_dir.as_os_str().is_empty() {
         return Err("Specify a notes_dir in settings.toml".into());
@@ -360,6 +406,20 @@ pub fn parse_at(args: Vec<String>, cwd: &Path) -> Result<Launch, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn extension_visibility_follows_preferences() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.display_title("a.b.TXT"), "a.b");
+        settings.default_extension = "md".into();
+        assert_eq!(settings.display_title("a.txt"), "a.txt");
+        assert_eq!(settings.display_title("a.MD"), "a");
+        settings.hide_default_extension = false;
+        assert_eq!(settings.display_title("a.md"), "a.md");
+        settings.hide_all_extensions = true;
+        assert_eq!(settings.display_title("a.b.log"), "a.b");
+        assert_eq!(settings.display_title(".env"), ".env");
+    }
+
     #[test]
     fn new_notes_default_to_txt_unless_configured() {
         let legacy: Settings = toml::from_str("notes_dir = 'Notes'").unwrap();

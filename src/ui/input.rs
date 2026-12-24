@@ -18,6 +18,11 @@ impl Notes {
     }
     fn index(&self, p: Point<Pixels>) -> usize {
         let text = &self.buffer().text;
+        if self.mode == Mode::Write
+            && let Some(i) = self.live.index(p)
+        {
+            return text.floor_char_boundary(i.min(text.len()));
+        }
         let i = self
             .layout
             .as_ref()
@@ -38,6 +43,16 @@ impl Notes {
         self.sidebar_focused = false;
         w.focus(&self.focus, cx);
         let i = self.index(e.position);
+        if self.mode == Mode::Write
+            && e.modifiers.control
+            && let Some(link) = self.live.link(i)
+            && let Some(url) = self.body.text.get(link.url.clone())
+            && crate::markdown::web_url(url)
+        {
+            cx.open_url(url);
+            cx.stop_propagation();
+            return;
+        }
         let b = self.edit();
         b.go(i, e.modifiers.shift);
         let line = b.line();
@@ -77,6 +92,14 @@ impl Notes {
     }
     pub(super) fn drag(&mut self, e: &MouseMoveEvent, w: &mut Window, cx: &mut Context<Self>) {
         if self.dragging && e.pressed_button == Some(MouseButton::Left) {
+            if self.mode == Mode::Write
+                && let Some(view) = &mut self.preview
+            {
+                if view.extend(e.position) {
+                    cx.notify();
+                }
+                return;
+            }
             let i = self.index(e.position);
             self.edit().go(i, true);
             self.notify_input(false, w, cx)
@@ -86,6 +109,24 @@ impl Notes {
         let key = e.keystroke.key.as_str();
         let m = e.keystroke.modifiers;
         if e.prefer_character_input && m.alt {
+            return;
+        }
+        if self.mode == Mode::Write
+            && m.control
+            && !m.alt
+            && !m.shift
+            && !m.platform
+            && let Some(view) = &mut self.preview
+            && matches!(key, "a" | "c" | "insert")
+        {
+            if key == "a" {
+                view.select_all();
+                cx.notify();
+            } else if !view.selected().is_empty() {
+                cx.write_to_clipboard(ClipboardItem::new_string(view.selected().to_owned()));
+            }
+            w.prevent_default();
+            cx.stop_propagation();
             return;
         }
         if self.sidebar_focused && self.mode == Mode::Write {
@@ -131,7 +172,36 @@ impl Notes {
     fn editor_key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let key = e.keystroke.key.as_str();
         let m = e.keystroke.modifiers;
-        if self.mode.prompt() {
+        if self.mode == Mode::Write
+            && let Some(link) = self.live.link(self.body.head)
+            && m == Modifiers::default()
+            && matches!(key, "escape" | "enter" | "tab")
+        {
+            if key == "tab" {
+                let target = if self.body.head >= link.url.start {
+                    link.label.clone()
+                } else {
+                    link.url.clone()
+                };
+                self.body.select(target);
+            } else {
+                self.body.go(link.url.end + 1, false);
+            }
+            self.notify_input(false, w, cx);
+            w.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        if self.menu == Menu::Blocks
+            && (key == "escape" || (key == "backspace" && self.field.text.is_empty()))
+        {
+            let literal = format!("/{}", self.field.text);
+            self.mode(Mode::Write, "");
+            if key == "escape" && !self.locked() {
+                self.body.insert(&literal);
+                self.notify_input(true, w, cx);
+            }
+        } else if self.mode.prompt() {
             match key {
                 "escape" => self.cancel(cx),
                 "enter" if !e.is_held => self.accept(cx),
@@ -151,7 +221,9 @@ impl Notes {
         } else if key == "escape" {
             if self.error.take().is_none() {
                 if self.mode == Mode::Write {
-                    if self.shortcut(key, m) == Some(Cmd::Hide) {
+                    if self.preview.is_some() {
+                        self.run(Cmd::Preview, cx);
+                    } else if self.shortcut(key, m) == Some(Cmd::Hide) {
                         self.hide(cx)
                     }
                 } else {
@@ -162,6 +234,8 @@ impl Notes {
             if !e.is_held {
                 self.run(cmd, cx)
             }
+        } else if self.mode == Mode::Write && self.preview.is_some() {
+            return;
         } else if self.mode == Mode::Find && key == "enter" {
             self.find(m.shift)
         } else if self.mode != Mode::Write && key == "enter" {
@@ -204,28 +278,33 @@ impl Notes {
                     let right = key == "right";
                     let i = if !m.shift && !r.is_empty() {
                         if right { r.end } else { r.start }
+                    } else if self.mode == Mode::Write {
+                        self.live
+                            .horizontal(b.head, b.step(right, m.control), right)
                     } else {
                         b.step(right, m.control)
                     };
                     self.edit().go(i, m.shift)
                 }
                 (_, "home" | "end") => {
-                    let r = if m.control { 0..b.text.len() } else { b.line() };
+                    let r = if m.control {
+                        0..b.text.len()
+                    } else if self.mode == Mode::Write {
+                        self.live.field().unwrap_or_else(|| b.line())
+                    } else {
+                        b.line()
+                    };
                     self.edit()
                         .go(if key == "home" { r.start } else { r.end }, m.shift)
                 }
                 (_, "up" | "down" | "pageup" | "pagedown") => {
-                    if let Some(l) = &self.layout
-                        && let Some(p) = l.position_for_index(b.head)
-                    {
+                    if let Some((p, h)) = self.position(b.head) {
                         let step = if key.starts_with("page") {
                             self.scroll.bounds().size.height
                         } else {
-                            l.line_height()
+                            h
                         };
-                        let y = p.y
-                            + l.line_height() * 0.5
-                            + if key.ends_with("up") { -step } else { step };
+                        let y = p.y + h * 0.5 + if key.ends_with("up") { -step } else { step };
                         let i = self.index(point(p.x, y));
                         self.edit().go(i, m.shift)
                     }
@@ -233,11 +312,33 @@ impl Notes {
                 (_, "backspace" | "delete") => {
                     if r.is_empty() {
                         let i = b.step(key == "delete", m.control);
+                        if self.mode == Mode::Write
+                            && self.live.horizontal(b.head, i, key == "delete") != i
+                        {
+                            return;
+                        }
+                        if self.mode == Mode::Write
+                            && let Some(field) = self.live.field()
+                            && !(field.start..=field.end).contains(&i)
+                        {
+                            return;
+                        }
                         self.edit().go(i, true)
                     }
                     if !self.buffer().selection().is_empty() {
                         self.edit().insert("");
                         changed = true
+                    }
+                }
+                (false, "tab" | "enter")
+                    if self.mode == Mode::Write && self.live.field().is_some() =>
+                {
+                    if let Some(r) = self.live.next_field(m.shift) {
+                        self.body.select(r);
+                    } else if let Some(link) = self.live.link(b.head) {
+                        self.body.go(link.url.end + 1, false);
+                    } else if !m.shift {
+                        changed = self.extend_table(false);
                     }
                 }
                 (false, "enter") => {
@@ -264,6 +365,15 @@ impl Notes {
         cx.stop_propagation();
         cx.notify()
     }
+    fn position(&self, i: usize) -> Option<(Point<Pixels>, Pixels)> {
+        if self.mode == Mode::Write
+            && let Some(p) = self.live.position(i)
+        {
+            return Some(p);
+        }
+        let l = self.layout.as_ref()?;
+        Some((l.position_for_index(i)?, l.line_height()))
+    }
     fn replace_input(
         &mut self,
         range: Option<Range<usize>>,
@@ -275,20 +385,58 @@ impl Notes {
     ) {
         if self.mode == Mode::Delete
             || self.mode.prompt()
-            || self.mode == Mode::Write && self.locked()
+            || self.mode == Mode::Write && (self.locked() || self.preview.is_some())
         {
             return;
         }
         self.sidebar_focused = false;
+        if s == "/"
+            && !mark
+            && self.mode == Mode::Write
+            && self.markdown()
+            && self.body.selection().is_empty()
+            && self.body.marked.is_none()
+            && self.body.text[self.body.line()].trim().is_empty()
+            && !self
+                .document()
+                .code
+                .iter()
+                .any(|r| r.contains(&self.body.head))
+            && self.can_run(Cmd::Table)
+        {
+            self.menu_anchor = self
+                .position(self.body.head)
+                .unwrap_or((point(px(18.), px(90.)), px(24.)));
+            self.open_menu(Menu::Blocks);
+            cx.notify();
+            return;
+        }
         let mut text = s.replace("\r\n", "\n").replace('\r', "\n");
         if self.mode != Mode::Write {
             text = text.replace('\n', " ")
         }
-        let b = self.edit();
+        let b = self.buffer();
         let r = range
             .map(|r| b.bytes(r))
             .or_else(|| b.marked.clone())
             .unwrap_or_else(|| b.selection());
+        if self.mode == Mode::Write
+            && self.markdown()
+            && text.contains('|')
+            && text.contains('\n')
+            && self.document().table_ranges.iter().any(|table| {
+                table.start <= r.start
+                    && r.end <= table.end
+                    && (r.is_empty() || r.start != table.start || r.end != table.end)
+                    && (r.start < table.end || !self.body.text[..table.end].ends_with('\n'))
+            })
+            && !Document::parse(&text).table_ranges.is_empty()
+        {
+            self.error = Some("Move outside the table to paste another table.".into());
+            cx.notify();
+            return;
+        }
+        let b = self.edit();
         let start = r.start;
         b.replace(r, &text);
         if mark && !text.is_empty() {
@@ -372,16 +520,12 @@ impl EntityInputHandler for Notes {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let layout = self.layout.as_ref()?;
         let r = self.buffer().bytes(r);
-        let p = layout.position_for_index(r.start)?;
-        let end = layout.position_for_index(r.end).unwrap_or(p);
+        let (p, h) = self.position(r.start)?;
+        let end = self.position(r.end).map_or(p, |v| v.0);
         Some(Bounds::new(
             p,
-            size(
-                (end.x - p.x).max(px(1.)),
-                end.y - p.y + layout.line_height(),
-            ),
+            size((end.x - p.x).max(px(1.)), end.y - p.y + h),
         ))
     }
     fn character_index_for_point(

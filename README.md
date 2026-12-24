@@ -1,10 +1,12 @@
 # <img src="assets/rustynotes-256.png" width="48" alt="" align="absmiddle"> RustyNotes
 
-A native Windows 11 text editor with an autosaved notes library. Press **Ctrl+O** to open a file, **Ctrl+Alt+N** to show or hide the window and **Ctrl+K** for commands.
+A native Windows 11 text editor with an autosaved notes library. Press **Ctrl+O** to open a file, **Win+Shift+N** to show or hide the window and **Ctrl+K** for commands.
 
 ![RustyNotes on Windows 11 with the sidebar and inline Markdown](rustynotes.png)
 
 RustyNotes is an independent community add-on for [RustyFiles](https://github.com/gelenmedya/rustyfiles). The same executable works on its own. It uses Rust 2024, [rf-gpui](https://github.com/gelenmedya/rf-gpui), Direct3D 11 and Win32. Notes stay on disk. No browser, account, network service or updater is required.
+
+The per-user installer adds `rustynotes` to your user PATH. Open a new terminal and run `rustynotes "C:\Notes\Project plan.txt"` from any directory. The portable ZIP alone does not change PATH.
 
 ## Install
 
@@ -28,7 +30,9 @@ Before removing a standalone installation, run `rustynotes.exe --uninstall` and 
 
 ## Open and save text files
 
-Use the folder button, **Ctrl+O**, drag and drop, or File Explorer's **Open with** and choose `rustynotes.exe`. Select multiple files to open them in the sidebar. RustyNotes does not change Windows defaults.
+Use the folder button, **Ctrl+O**, drag and drop, or File Explorer's **Open with** and choose `rustynotes.exe`. Select multiple files to open them in the sidebar.
+
+For Start menu, **Open with** and **Default apps** integration, quit the portable copy and run `.\install.ps1 -Executable .\rustynotes.exe` from the extracted ZIP in PowerShell. This installs RustyNotes for your Windows account. Open **Preferences → General → Default text editor → Choose in Windows…** and choose RustyNotes for each extension you want, such as `.txt` or `.md`. The installer preserves existing defaults. For a file without an extension, use **Open with** or **Ctrl+O**. Remove the installed copy from Windows **Installed apps**.
 
 Open and Save As use the registered Windows file dialogs. When RustyFiles handles these dialogs, its picker can forward requests to the running desktop session. RustyNotes reads `RUSTYFILES_CONFIG_DIR` for appearance, then clears it together with `RUSTYFILES_INSTANCE` and `RUSTYFILES_MULTI_INSTANCE` in its own process so test profiles stay out of the picker. Use `RUSTYNOTES_HOME` to isolate notes during testing.
 
@@ -47,9 +51,21 @@ Hover over a toolbar control to see its action and keyboard shortcut. In a TXT f
 
 Markdown styling applies to `.md`, `.markdown`, `.mdown`, `.mkd` and `.mdx`. Headings, emphasis, strong text, code spans, fenced code, lists and completed tasks are styled in place. Enter continues a list, and Enter on an empty marker exits it. Click the brackets of a task to toggle it. Other files use literal text, tabs and line breaks.
 
+Use the three view buttons at the right of the Markdown toolbar to choose **Live**, **Source** or **Preview**. Set the default under **Preferences → Appearance → Markdown**. Live shows formatting as you type. Source exposes every delimiter. Preview is read-only.
+
+Type `/` on a blank Markdown line to search for a block, then use the arrow keys and Enter. Esc keeps the literal slash and query. The heading button opens a choice of six levels and plain paragraph text.
+
+In Live, click a table cell to edit it. Tab and Shift+Tab move between cells. Tab in the last cell adds a row. Use the **+** below or to the right of the table to expand it. The six-dot handle on the left opens a menu to insert or delete rows and columns, change column alignment, promote a row to the header or remove the table. Ctrl+Z undoes each change. Tables cannot be nested. Uneven tables stay editable as source.
+
+Removing header formatting retains the original labels as data. Markdown requires a header row, so RustyNotes writes an empty one and hides it in Live and Preview. Other readers may show that blank row.
+
+Click an inline link to edit its label and address. Tab switches fields, Enter or Esc leaves the link, and Ctrl+click opens a web address. Use Source for reference-style links.
+
+In Preview, drag to select rendered text or press **Ctrl+A** to select all. **Ctrl+C** copies plain text, with tabs between table cells and line breaks between rows.
+
 | Shortcut | Action |
 | --- | --- |
-| Ctrl+Alt+N | Show or hide globally while running |
+| Win+Shift+N | Show or hide globally while running |
 | Ctrl+K | Search commands |
 | Ctrl+O, Ctrl+Shift+N | Open files, start a new text file |
 | Ctrl+P | Find a note or open file by title or content |
@@ -59,8 +75,12 @@ Markdown styling applies to `.md`, `.markdown`, `.mdown`, `.mkd` and `.mdx`. Hea
 | Ctrl+N, F2, Ctrl+D | New, rename, duplicate |
 | Delete in the sidebar | Move the selected library note to local trash |
 | Ctrl+Shift+D | Confirm moving the note to local trash |
-| Ctrl+1, Ctrl+Shift+L | Toggle a heading or bullet on the current line |
+| Ctrl+1 through Ctrl+6, Ctrl+0 | Choose a heading level or return to paragraph text |
+| Ctrl+Shift+L | Toggle a bullet on the current line |
 | Ctrl+B, Ctrl+I, Ctrl+Shift+C | Wrap text in bold, italic or a code fence |
+| Ctrl+Shift+M | Toggle the read-only Markdown preview. Esc returns to editing. |
+| Ctrl+L | Insert a link using the selection as its label or web address |
+| Ctrl+Shift+T | Insert a two-column table. Selected lines become rows, split at the first tab. |
 | Ctrl+Enter | Make or toggle a task |
 | Ctrl+Z, Ctrl+Y | Undo and redo within the current note |
 | Ctrl+S, Ctrl+Shift+S | Save, Save as |
@@ -82,7 +102,10 @@ New installations store preferences in `%APPDATA%\RustyNotes\settings.toml`. Exi
 ```toml
 notes_dir = "Notes"
 default_extension = "txt"
-hotkey = "Ctrl+Alt+N"
+markdown_view = "live"
+hide_default_extension = true
+hide_all_extensions = false
+hotkey = "Win+Shift+N"
 theme = "auto"
 mica = true
 startup = false

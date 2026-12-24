@@ -240,7 +240,10 @@ mod tests {
         };
         session.restore(&library, &mut notes, &mut None);
         assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].display_title(), "Meeting");
+        assert_eq!(
+            crate::config::Settings::default().display_title(notes[0].proposed_name()),
+            "Meeting"
+        );
         assert!(notes[0].draft.is_some());
         assert_eq!(fs::read_to_string(path)?, "");
         fs::remove_dir_all(home)
@@ -411,7 +414,10 @@ mod tests {
             assert_eq!(&*notes[0].draft.as_ref().unwrap().text, "new draft 🌍");
             assert!(notes[1].scratch && notes[1].markdown());
             assert_eq!(notes[1].draft.as_ref().unwrap().head, 9);
-            assert_eq!(notes[2].display_title(), "third");
+            assert_eq!(
+                crate::config::Settings::default().display_title(notes[2].proposed_name()),
+                "third"
+            );
         }
         assert_eq!(fs::read_to_string(&path)?, "original");
         fs::write(&path, "external edit")?;

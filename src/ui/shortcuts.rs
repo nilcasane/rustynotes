@@ -36,8 +36,8 @@ pub(super) fn chord(key: &str, m: Modifiers) -> Option<String> {
     for (down, label) in [
         (m.control, "Ctrl+"),
         (m.alt, "Alt+"),
-        (m.shift, "Shift+"),
         (m.platform, "Win+"),
+        (m.shift, "Shift+"),
     ] {
         if down {
             spec.push_str(label);
@@ -62,7 +62,7 @@ pub(super) fn assign(
     target: Option<Cmd>,
     key: Option<String>,
 ) -> Result<(), String> {
-    let default = target.map_or("Ctrl+Alt+N", |cmd| cmd.binding().1);
+    let default = target.map_or(crate::config::DEFAULT_HOTKEY, |cmd| cmd.binding().1);
     let name = key.as_deref().unwrap_or(default);
     if !name.is_empty() {
         if matches!(
@@ -81,7 +81,7 @@ pub(super) fn assign(
             return Err("Reserved for editing or window controls.".into());
         }
         if target.is_some() && same(settings.global_key(), name) {
-            return Err("Already used by the global shortcut.".into());
+            return Err("Already used by the Launcher shortcut.".into());
         }
         if (target.is_some() || settings.hotkey_enabled)
             && let Some((_, label, _)) =
@@ -115,7 +115,16 @@ impl Notes {
             if self.mode != Mode::Write
                 && matches!(
                     cmd,
-                    Cmd::Check | Cmd::Heading | Cmd::Bullet | Cmd::Bold | Cmd::Italic | Cmd::Code
+                    Cmd::Check
+                        | Cmd::Heading(_)
+                        | Cmd::Grid(_)
+                        | Cmd::Bullet
+                        | Cmd::Bold
+                        | Cmd::Italic
+                        | Cmd::Code
+                        | Cmd::Link
+                        | Cmd::Table
+                        | Cmd::Preview
                 )
             {
                 return None;
@@ -137,7 +146,7 @@ mod tests {
     fn shortcut_overrides_reset_and_reject_duplicates() {
         let mut settings = Settings::default();
         assert!(assign(&mut settings, Some(Cmd::Save), Some("Ctrl+O".into())).is_err());
-        assert!(assign(&mut settings, Some(Cmd::Save), Some("Ctrl+Alt+N".into())).is_err());
+        assert!(assign(&mut settings, Some(Cmd::Save), Some("Shift+Win+N".into())).is_err());
         assign(&mut settings, Some(Cmd::Save), Some("F7".into())).unwrap();
         assert_eq!(Cmd::Save.key(&settings), "F7");
         assign(&mut settings, Some(Cmd::Save), None).unwrap();

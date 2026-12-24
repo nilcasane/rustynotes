@@ -1,10 +1,15 @@
 use super::*;
+mod live;
+mod popup;
 mod preferences;
+mod preview;
 use crate::{
     config::color,
     markdown::{self, Kind},
 };
-pub(super) use preferences::{capture_global, open_preferences};
+pub(super) use live::LiveLayout;
+pub(super) use preferences::{capture_global, open_preferences, pin_preferences};
+pub(super) use preview::ReadingView;
 use std::ops::Range;
 
 #[derive(Clone, Copy)]
@@ -94,6 +99,22 @@ impl Palette {
 
 fn icon(name: &str) -> Svg {
     let path = match name {
+        "grip" => "M9 5H9.2M15 5H15.2M9 12H9.2M15 12H15.2M9 19H9.2M15 19H15.2",
+        "plus" => "M5 12H19M12 5V19",
+        "add-row" => "M3 4H21V11H3ZM12 14V22M8 18H16",
+        "add-col" => "M4 3H11V21H4ZM14 12H22M18 8V16",
+        "header-row" => "M3 4H21V20H3ZM3 10H21M6 7H18M12 10V20",
+        "promote" => "M4 4H20M12 20V8M7 13L12 8L17 13",
+        "align-left" => "M4 5H20M4 10H14M4 15H20M4 20H14",
+        "align-center" => "M4 5H20M7 10H17M4 15H20M7 20H17",
+        "align-right" => "M4 5H20M10 10H20M4 15H20M10 20H20",
+        "trash" => "M3 6H21M9 6V3H15V6M6 6L7 21H17L18 6M10 10V17M14 10V17",
+        "slash" => "M17 3L7 21",
+        "link" => "M10 13L14 9M9 8L11 6A5 5 0 0 1 18 13L16 15M15 16L13 18A5 5 0 0 1 6 11L8 9",
+        "table" => "M3 4H21V20H3ZM3 9H21M3 14.5H21M12 9V20",
+        "live" => "M4 5H13M4 10H10M4 15H7M10 20L11 16L19 8L22 11L14 19ZM17 10L20 13",
+        "source" => "M5 2H15L20 7V22H5ZM14 2V8H20M10 12L7.5 15L10 18M15 12L17.5 15L15 18",
+        "preview" => "M2 12Q12 -3 22 12Q12 27 2 12ZM15 12A3 3 0 1 1 9 12A3 3 0 1 1 15 12",
         "open" => {
             "M3 17V6Q3 4 5 4H10L13 7H19Q21 7 21 9V10M3 19L6 11H22L19 19Q19 20 17 20H5Q3 20 3 19Z"
         }
@@ -109,6 +130,12 @@ fn icon(name: &str) -> Svg {
             "M3 7H6M12 7H21M3 17H12M18 17H21M6 7A3 3 0 1 0 12 7A3 3 0 1 0 6 7M12 17A3 3 0 1 0 18 17A3 3 0 1 0 12 17"
         }
         "check" => "M4 12L9 17L20 6",
+        "bold" => "M6 4H13A4 4 0 0 1 13 12H6M7 4V20M6 20H14A4 4 0 0 0 14 12H7",
+        "italic" => "M10 4H20M4 20H14M15 4L9 20",
+        "heading" => "M4 5V19M15 5V19M4 12H15M18 13L20 11V19",
+        "bullet" => "M4 6H5M4 12H5M4 18H5M10 6H21M10 12H21M10 18H21",
+        "checklist" => "M2 6L4 8L8 4M2 16L4 18L8 14M12 6H22M12 16H22",
+        "code" => "M7 7L2 12L7 17M17 7L22 12L17 17M14 4L10 20",
         "reset" => {
             "M3 4V10H9M3 10C4 6 7.5 3.5 12 3.5C17 3.5 21 7.3 21 12.2C21 17 17 21 12 21C8.5 21 5.5 19 4 16"
         }
@@ -118,7 +145,11 @@ fn icon(name: &str) -> Svg {
         }
         _ => "M6 3H18Q20 3 20 5V15L14 21H6Q4 21 4 19V5Q4 3 6 3ZM14 21V15H20M8 8H16M8 12H13",
     };
-    let width = if name == "menu" { 3.2 } else { 1.7 };
+    let width = match name {
+        "menu" | "grip" => 3.2,
+        "bold" => 2.9,
+        _ => 1.7,
+    };
     svg().data(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" fill="none" stroke="black" stroke-width="{width}" stroke-linecap="round" stroke-linejoin="round"><path d="{path}"/></svg>"#).as_bytes()).size(px(17.))
 }
 
@@ -138,6 +169,14 @@ fn styled(
         let mut h = HighlightStyle::default();
         match k {
             Kind::Marker => h.color = Some(p.muted),
+            Kind::Link => {
+                h.color = Some(p.accent);
+                h.underline = Some(UnderlineStyle {
+                    thickness: px(1.),
+                    color: Some(p.accent),
+                    wavy: false,
+                });
+            }
             Kind::Heading => {
                 h.font_weight = Some(FontWeight::BOLD);
                 h.color = Some(p.accent)
@@ -235,6 +274,8 @@ fn action_hint(
         .map_or("RustyNotes", |(_, label, _)| label);
     let keys = SharedString::from(cmd.key(settings).to_owned());
     let label = match cmd {
+        Cmd::Headings => "Headings",
+        Cmd::TableMenu => "Table options",
         Cmd::Pin if active => "Unpin window",
         Cmd::Pin => "Keep on top",
         Cmd::Sidebar if active => "Hide sidebar",
@@ -253,6 +294,11 @@ fn pending_dot(p: Palette) -> Div {
 }
 
 impl Notes {
+    // Routine background writes should not flash a warning on each edit.
+    fn show_pending(&self) -> bool {
+        self.dirty && (self.manual() || self.save_failed)
+    }
+
     fn button(
         &self,
         id: &'static str,
@@ -274,8 +320,129 @@ impl Notes {
             .hover(move |d| d.bg(p.hover).text_color(p.text))
             .cursor_pointer()
             .child(icon(id).text_color(if active { p.accent } else { p.muted }))
-            .on_click(cx.listener(move |s, _, _, cx| s.run(cmd, cx)))
+            .on_click(cx.listener(move |s, _, w, cx| {
+                if matches!(cmd, Cmd::Headings | Cmd::TableMenu) {
+                    let at = w.mouse_position();
+                    s.menu_anchor = (point(at.x - px(12.), at.y - px(14.)), px(28.));
+                }
+                s.run(cmd, cx)
+            }))
     }
+    fn format_bar(&self, p: Palette, compact: bool, cx: &Context<Self>) -> Div {
+        let mut row = div()
+            .flex()
+            .items_start()
+            .flex_shrink_0()
+            .pr(px(6.))
+            .gap(px(3.));
+        if self.preview.is_some() {
+            row = row.child(
+                div()
+                    .flex_1()
+                    .pl(px(16.))
+                    .py(px(9.))
+                    .text_color(p.muted)
+                    .child("Preview"),
+            );
+        } else {
+            row = row.child(self.format_controls(p, compact, cx));
+        }
+        if self.markdown() {
+            for (mode, label) in MarkdownView::OPTIONS {
+                let glyph = match mode {
+                    MarkdownView::Live => "live",
+                    MarkdownView::Source => "source",
+                    MarkdownView::Preview => "preview",
+                };
+                let active = mode == self.view_mode;
+                row = row.child(
+                    div()
+                        .id(("view", mode as usize))
+                        .mt(px(4.))
+                        .size(px(if compact { 25. } else { 28. }))
+                        .flex_shrink_0()
+                        .rounded(px(7.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .tooltip(hint(p, label, ""))
+                        .when(active, |d| d.bg(p.selected))
+                        .when(!active, |d| d.hover(move |d| d.bg(p.hover)))
+                        .child(icon(glyph).text_color(if active { p.accent } else { p.muted }))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            if s.view_mode != mode {
+                                s.set_view(mode);
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+        }
+        row
+    }
+    fn format_controls(&self, p: Palette, compact: bool, cx: &Context<Self>) -> Div {
+        let selection = self.body.selection();
+        let text = &self.body.text;
+        let wrapped = |start: &str, end: &str| {
+            text[..selection.start].ends_with(start) && text[selection.end..].starts_with(end)
+        };
+        let line = &text[self.body.line()];
+        let task = ["- [ ] ", "- [x] ", "- [X] "]
+            .iter()
+            .any(|m| line.trim_start().starts_with(m));
+        let bold = wrapped("**", "**");
+        let mut bar = div()
+            .flex()
+            .items_center()
+            .flex_1()
+            .min_w_0()
+            .flex_wrap()
+            .py(px(4.))
+            .pl(px(if compact { 6. } else { 19. }))
+            .gap(px(2.));
+        for (id, cmd, active) in [
+            ("heading", Cmd::Headings, line.starts_with('#')),
+            ("bold", Cmd::Bold, bold),
+            (
+                "italic",
+                Cmd::Italic,
+                wrapped("*", "*") && (!bold || wrapped("***", "***")),
+            ),
+            ("bullet", Cmd::Bullet, line.starts_with("- ") && !task),
+            ("checklist", Cmd::Check, task),
+            ("code", Cmd::Code, wrapped("```\n", "\n```")),
+            ("link", Cmd::Link, false),
+            (
+                "table",
+                if self.markdown() && !self.can_run(Cmd::Table) {
+                    Cmd::TableMenu
+                } else {
+                    Cmd::Table
+                },
+                false,
+            ),
+        ] {
+            if !self.can_run(cmd) {
+                continue;
+            }
+            if matches!(cmd, Cmd::Bullet | Cmd::Code) {
+                bar = bar.child(
+                    div()
+                        .mx(px(3.))
+                        .w(px(1.))
+                        .h(px(14.))
+                        .bg(p.text.opacity(0.14)),
+                );
+            }
+            bar = bar.child(
+                self.button(id, cmd, self.markdown() && active, p, cx)
+                    .size(px(if compact { 27. } else { 30. })),
+            );
+        }
+        bar
+    }
+
     fn header(&self, name: String, p: Palette, cx: &Context<Self>) -> Div {
         let title_action = if self.external() {
             Cmd::SaveAs
@@ -313,8 +480,10 @@ impl Notes {
                     .cursor_pointer()
                     .hover(move |d| d.bg(p.hover))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .when(self.dirty, |d| d.child(pending_dot(p)))
+                    // Balance the trailing indicator so the title never shifts.
+                    .child(div().size(px(6.)).flex_shrink_0())
                     .child(div().min_w_0().truncate().child(name))
+                    .child(pending_dot(p).when(!self.show_pending(), |d| d.invisible()))
                     .on_click(cx.listener(move |s, _, _, cx| s.run(title_action, cx))),
             )
             .child(
@@ -337,6 +506,12 @@ impl Notes {
                 Mode::Search => "Search notes",
                 Mode::Rename => "Filename",
                 Mode::Find => "Find text",
+                Mode::Palette => match self.menu {
+                    Menu::Blocks => "Insert a block…",
+                    Menu::Headings => "Heading level…",
+                    Menu::Table => "Table options…",
+                    Menu::All => "Type a command…",
+                },
                 _ => "Type a command…",
             }
         };
@@ -432,6 +607,22 @@ impl Notes {
         }
         content
     }
+    fn sidebar_width(w: &Window, preferred: Option<f32>) -> Pixels {
+        let width = f32::from(w.viewport_size().width);
+        let default = if width < 520. { 162. } else { 210. };
+        px(preferred
+            .unwrap_or(default)
+            .clamp(150., (width - 218.).max(150.)))
+    }
+
+    pub(super) fn end_drag(&mut self, cx: &mut Context<Self>) {
+        self.dragging = false;
+        if self.sidebar_drag_offset.take().is_some() {
+            self.persist();
+            cx.notify();
+        }
+    }
+
     fn sidebar(&mut self, p: Palette, w: &Window, cx: &Context<Self>) -> Div {
         let searching = self.mode == Mode::Search;
         let mut field = div()
@@ -478,7 +669,7 @@ impl Notes {
                         let index = if searching { app.results[i] } else { i };
                         let note = &app.notes[index];
                         let pending = if app.active == Some(index) {
-                            app.dirty
+                            app.show_pending()
                         } else {
                             note.draft.is_some()
                         };
@@ -507,11 +698,13 @@ impl Notes {
                                         .gap(px(7.))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child(
-                                            div()
-                                                .min_w_0()
-                                                .truncate()
-                                                .child(note.display_title().to_owned()),
+                                            div().min_w_0().truncate().child(
+                                                app.settings
+                                                    .display_title(note.proposed_name())
+                                                    .to_owned(),
+                                            ),
                                         )
+                                        .when(!pending, |d| d.child(pending_dot(p).invisible()))
                                         .when(pending, |d| {
                                             d.child(pending_dot(p).id(("draft", i)).tooltip(hint(
                                                 p,
@@ -563,12 +756,44 @@ impl Notes {
             .track_scroll(&self.note_list)
             .into_any_element()
         };
+        let width = Self::sidebar_width(w, self.session.sidebar_width);
+        let grip = div()
+            .id("sidebar-resize")
+            .absolute()
+            .right_0()
+            .top_0()
+            .h_full()
+            .w(px(9.))
+            .cursor_col_resize()
+            .group("sidebar-resize")
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(1.))
+                    .h(px(36.))
+                    .when(self.sidebar_drag_offset.is_some(), |d| {
+                        d.bg(p.accent.opacity(0.3))
+                    })
+                    .group_hover("sidebar-resize", move |d| d.bg(p.accent.opacity(0.18))),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    if e.click_count == 2 {
+                        s.session.sidebar_width = None;
+                        s.persist();
+                    } else {
+                        s.sidebar_drag_offset = Some(e.position.x - width);
+                    }
+                    cx.notify();
+                }),
+            );
         div()
-            .w(px(if w.viewport_size().width < px(520.) {
-                162.
-            } else {
-                210.
-            }))
+            .relative()
+            .w(width)
             .flex_shrink_0()
             .flex()
             .flex_col()
@@ -579,8 +804,12 @@ impl Notes {
             .ml(px(10.))
             .child(field)
             .child(rows)
+            .child(grip)
     }
     fn dialog(&mut self, p: Palette, w: &Window, cx: &Context<Self>) -> AnyElement {
+        if self.mode == Mode::Palette && self.menu != Menu::All {
+            return self.context_popup(p, w, cx);
+        }
         let mut card = div()
             .id("card")
             .flex()
@@ -602,7 +831,15 @@ impl Notes {
                     .gap(px(12.))
                     .p(px(8.))
                     .text_color(p.muted)
-                    .child(icon("search").text_color(p.muted))
+                    .child(
+                        icon(match self.menu {
+                            Menu::Blocks => "slash",
+                            Menu::Headings => "heading",
+                            Menu::Table => "table",
+                            Menu::All => "search",
+                        })
+                        .text_color(p.muted),
+                    )
                     .child(div().flex_1().min_w_0().child(self.editor(false, p, w, cx))),
             );
             let mut list = div()
@@ -633,7 +870,18 @@ impl Notes {
                         .cursor_pointer()
                         .when(i == self.cursor, |d| d.bg(p.selected))
                         .hover(move |d| d.bg(p.hover))
-                        .when(cmd == Cmd::Delete, |d| d.text_color(p.danger))
+                        .when(
+                            matches!(
+                                cmd,
+                                Cmd::Delete
+                                    | Cmd::Grid(
+                                        TableAction::DeleteRow
+                                            | TableAction::DeleteColumn
+                                            | TableAction::DeleteTable
+                                    )
+                            ),
+                            |d| d.text_color(p.danger),
+                        )
                         .child(label)
                         .child(
                             div()
@@ -793,17 +1041,14 @@ impl Notes {
 }
 impl Render for Notes {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let name = self.current().map_or_else(
-            || {
-                let mut name = self.proposed_name();
-                if name.ends_with(".txt") {
-                    name.truncate(name.len() - 4);
-                }
-                name
-            },
-            |note| note.display_title().to_owned(),
+        let name = self
+            .settings
+            .display_title(&self.proposed_name())
+            .to_owned();
+        let title = format!(
+            "{name}{} — RustyNotes",
+            if self.show_pending() { " *" } else { "" }
         );
-        let title = format!("{}{} — RustyNotes", if self.dirty { "*" } else { "" }, name);
         if title != self.caption {
             w.set_window_title(&title);
             self.caption = title
@@ -823,43 +1068,79 @@ impl Render for Notes {
             .track_focus(&self.focus)
             .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| s.open_paths(paths.paths(), cx)))
             .on_key_down(cx.listener(Self::key))
-            .on_mouse_move(cx.listener(Self::drag))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|s, _, _, _| s.dragging = false),
-            );
+            .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, w, cx| {
+                if let Some(offset) = s.sidebar_drag_offset {
+                    if e.pressed_button == Some(MouseButton::Left) {
+                        let width = Self::sidebar_width(w, Some((e.position.x - offset).into()));
+                        s.session.sidebar_width = Some(width.into());
+                        cx.notify();
+                    } else {
+                        s.end_drag(cx);
+                    }
+                } else {
+                    s.drag(e, w, cx);
+                }
+            }))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|s, _, _, cx| s.end_drag(cx)))
+            .on_mouse_up(MouseButton::Left, cx.listener(|s, _, _, cx| s.end_drag(cx)));
         root = root.child(self.header(name, p, cx));
         let mut main = div().flex().flex_1().min_h_0();
+        let mut editor_width = w.viewport_size().width;
         if self.session.sidebar || self.mode == Mode::Search {
+            editor_width -= Self::sidebar_width(w, self.session.sidebar_width) + px(10.);
             main = main.child(self.sidebar(p, w, cx))
         }
-        let write = self.editor(true, p, w, cx);
-        let editor = div()
-            .id("editor")
-            .bg(p.content)
-            .rounded(px(10.))
+        if self.markdown() && self.view_mode == MarkdownView::Preview {
+            self.preview
+                .get_or_insert_with(|| ReadingView::new(&self.body.text));
+        } else {
+            self.preview = None;
+        }
+        self.live.clear();
+        let mut document = div()
+            .flex()
+            .flex_col()
             .flex_1()
             .min_w_0()
             .h_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .px(px(26.))
-            .py(px(12.))
-            .cursor_text()
-            .child(write)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|s, e, w, cx| {
-                    if s.mode == Mode::Search {
-                        s.cancel(cx);
-                        cx.notify()
-                    } else if s.mode == Mode::Write && !s.dragging {
-                        s.mouse(e, w, cx)
-                    }
-                }),
-            );
+            .bg(p.content)
+            .rounded(px(10.));
+        if self.can_run(Cmd::Bold) {
+            document = document.child(self.format_bar(p, editor_width < px(400.), cx));
+        }
+        let editor = if let Some(preview) = &mut self.preview {
+            preview::render(preview, p, self.look.scale, cx)
+        } else if self.view_mode == MarkdownView::Live && self.markdown() {
+            self.live_editor(p, w, cx)
+        } else {
+            let write = self.editor(true, p, w, cx);
+            div()
+                .id("editor")
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .px(px(26.))
+                .py(px(12.))
+                .cursor_text()
+                .child(write)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|s, e, w, cx| {
+                        if s.mode == Mode::Search {
+                            s.cancel(cx);
+                            cx.notify()
+                        } else if s.mode == Mode::Write && !s.dragging {
+                            s.mouse(e, w, cx)
+                        }
+                    }),
+                )
+        };
         let label = if self.busy == Busy::Loading {
             "Loading…"
+        } else if !self.manual() && !self.show_pending() {
+            "Auto-save on"
         } else if self.busy == Busy::Saving {
             "Saving…"
         } else if self.dirty {
@@ -935,7 +1216,7 @@ impl Render for Notes {
                         .on_click(cx.listener(|s, _, _, cx| s.run(Cmd::Palette, cx))),
                 )
         }
-        root = root.child(main.child(editor)).child(footer);
+        root = root.child(main.child(document.child(editor))).child(footer);
         if matches!(
             self.mode,
             Mode::Palette
