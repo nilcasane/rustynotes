@@ -89,7 +89,10 @@ jobs:
             $zip = "packages/rustynotes-$arch/rustynotes-$version-$arch.zip"
             $assets += $zip, "$zip.sha256"
           }
-          gh release create $env:GITHUB_REF_NAME --repo $env:GITHUB_REPOSITORY --verify-tag --title "RustyNotes $version" --notes "Built by GitHub Actions from $env:GITHUB_REF_NAME ($env:GITHUB_SHA)." @assets
+          $notes = 'packages/rustynotes-x64/release-notes.md'
+          $run = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+          Add-Content -LiteralPath $notes -Value "`n[Built by GitHub Actions]($run) from $env:GITHUB_REF_NAME ($env:GITHUB_SHA)."
+          gh release create $env:GITHUB_REF_NAME --repo $env:GITHUB_REPOSITORY --verify-tag --title "RustyNotes $version" --notes-file $notes @assets
           if ($LASTEXITCODE -ne 0) { throw 'Release creation failed.' }
 
   verify:

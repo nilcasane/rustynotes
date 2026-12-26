@@ -2,7 +2,8 @@
 param(
     [ValidateSet('x64','arm64')][string]$Arch = 'x64',
     [string]$Executable = 'target\release\rustynotes.exe',
-    [ValidatePattern('^[\w.-]+/[\w.-]+$')][string]$Repository
+    [ValidatePattern('^[\w.-]+/[\w.-]+$')][string]$Repository,
+    [string]$OutputDirectory = 'dist'
 )
 $ErrorActionPreference = 'Stop'
 Push-Location (Split-Path $PSScriptRoot -Parent)
@@ -25,7 +26,7 @@ try {
             throw "Not a Windows $Arch binary"
         }
     } finally { $reader.Dispose() }
-    $output = New-Item -ItemType Directory -Force -Path dist
+    $output = New-Item -ItemType Directory -Force -Path $OutputDirectory
     $name = "rustynotes-$version-$Arch.zip"
     $zip = Join-Path $output.FullName $name
     Compress-Archive -LiteralPath $file.FullName, 'scripts/install.ps1', 'LICENSE', 'NOTICE.txt', 'README.md', 'CHANGELOG.md', 'DESIGN.md', 'rustynotes.png', 'assets' -DestinationPath $zip -Force
@@ -47,6 +48,13 @@ try {
         Sort-Object Name | Get-Content | Set-Content -Encoding ascii (Join-Path $output.FullName SHA256SUMS.txt)
     if ($Repository) {
         $url = "https://github.com/$Repository"
+        $sections = (Get-Content -Raw -Encoding utf8 -LiteralPath CHANGELOG.md) -split '(?m)^## '
+        $notes = $sections | Where-Object { ($_ -split '\r?\n', 2)[0] -ceq $version }
+        if (@($notes).Count -ne 1) { throw "Expected one changelog section for $version." }
+        $body = ($notes -split '\r?\n', 2)[1].Trim()
+        if (!$body) { throw 'Empty release notes.' }
+        $body, '', "[Windows installation and checksum instructions]($url/blob/v$version/README.md#install)" |
+            Set-Content -Encoding utf8 (Join-Path $output.FullName 'release-notes.md')
         Copy-Item -LiteralPath 'assets/rustynotes-256.png' -Destination $output.FullName -Force
         $entry = [ordered]@{
             id = 'rustynotes'
@@ -60,9 +68,9 @@ try {
             icon = "$url/releases/download/v$version/rustynotes-256.png"
             files = @{ $Arch = @{url = "$url/releases/download/v$version/$name"; sha256 = $hash; size = $size} }
             uninstall = '--uninstall'
-            summary = 'A floating text editor and Markdown notes with instant search.'
-            description = 'Edit text files and Markdown in a floating window. Search an autosaved library of local notes and follow the RustyFiles appearance, including HyperGlass. RustyNotes sends no data over the network.'
-            usage = 'Press Ctrl+Alt+N to show or hide RustyNotes, Ctrl+O to open a file and Ctrl+K for commands. Press Ctrl+, to edit settings.toml. Restart RustyNotes after changing its settings.'
+            summary = 'Write plain text and Markdown notes in a floating editor with instant search.'
+            description = 'Search local notes by title or content, edit Markdown tables and links, or use the simple editor. Auto-save applies only to the notes folder. RustyNotes follows the RustyFiles appearance, including HyperGlass. Windows startup is optional. The app is unsigned and sends no telemetry or notes over the network.'
+            usage = 'Select Open, then press Win+Shift+N to hide or show RustyNotes. Use Ctrl+O to open a file, Ctrl+S to save, Ctrl+K for commands and Ctrl+, for Preferences. To exit, choose Quit from the tray menu.'
         }
         $entry | ConvertTo-Json -Depth 6 | Set-Content -Encoding utf8 (Join-Path $output.FullName "addons-entry-$Arch.json")
     }

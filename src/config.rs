@@ -33,9 +33,47 @@ pub enum Theme {
     Black,
 }
 
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EditorOptions {
+    pub toolbar: bool,
+    pub text_toolbar: bool,
+    pub status_bar: bool,
+    pub note_previews: bool,
+    pub table_controls: bool,
+    pub slash_commands: bool,
+    pub continue_lists: bool,
+    pub clickable_tasks: bool,
+    pub source_highlighting: bool,
+    pub indent_with_spaces: bool,
+}
+impl EditorOptions {
+    const fn uniform(enabled: bool) -> Self {
+        Self {
+            toolbar: enabled,
+            text_toolbar: enabled,
+            status_bar: enabled,
+            note_previews: enabled,
+            table_controls: enabled,
+            slash_commands: enabled,
+            continue_lists: enabled,
+            clickable_tasks: enabled,
+            source_highlighting: enabled,
+            indent_with_spaces: enabled,
+        }
+    }
+}
+impl Default for EditorOptions {
+    fn default() -> Self {
+        Self::uniform(true)
+    }
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub simple_editor: bool,
+    pub editor: EditorOptions,
     pub notes_dir: PathBuf,
     pub default_extension: String,
     pub markdown_view: MarkdownView,
@@ -50,6 +88,20 @@ pub struct Settings {
     pub autosave: bool,
 }
 impl Settings {
+    pub fn editor_options(&self) -> EditorOptions {
+        if self.simple_editor {
+            EditorOptions::uniform(false)
+        } else {
+            self.editor
+        }
+    }
+    pub fn editor_view(&self) -> MarkdownView {
+        if self.simple_editor {
+            MarkdownView::Source
+        } else {
+            self.markdown_view
+        }
+    }
     pub fn display_title<'a>(&self, name: &'a str) -> &'a str {
         let path = Path::new(name);
         if self.hide_all_extensions
@@ -75,6 +127,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             notes_dir: "Notes".into(),
+            simple_editor: false,
+            editor: EditorOptions::default(),
             default_extension: "txt".into(),
             markdown_view: MarkdownView::Live,
             hide_default_extension: true,
@@ -225,7 +279,14 @@ pub fn save_preferences(home: &Path, old: &Settings, new: &Settings) -> Result<(
         if previous.get(&key) != Some(&value)
             || (key == "hotkey" && old.hotkey_enabled != new.hotkey_enabled)
         {
-            table.insert(key, value);
+            if key == "editor"
+                && let Some(toml::Value::Table(stored)) = table.get_mut(&key)
+                && let toml::Value::Table(options) = value
+            {
+                stored.extend(options);
+            } else {
+                table.insert(key, value);
+            }
         }
     }
     let updated = toml::to_string_pretty(&table).map_err(|e| e.to_string())?;
@@ -407,6 +468,19 @@ pub fn parse_at(args: Vec<String>, cwd: &Path) -> Result<Launch, String> {
 mod tests {
     use super::*;
     #[test]
+    fn simple_editor_keeps_custom_options() {
+        let mut settings: Settings = toml::from_str("[editor]\nslash_commands = false").unwrap();
+        assert!(settings.editor_options().toolbar);
+        assert!(!settings.editor_options().slash_commands);
+        settings.simple_editor = true;
+        assert!(!settings.editor_options().toolbar);
+        assert_eq!(settings.editor_view(), MarkdownView::Source);
+        settings.simple_editor = false;
+        assert_eq!(settings.editor_view(), MarkdownView::Live);
+        assert!(settings.editor_options().toolbar);
+        assert!(!settings.editor_options().slash_commands);
+    }
+    #[test]
     fn extension_visibility_follows_preferences() {
         let mut settings = Settings::default();
         assert_eq!(settings.display_title("a.b.TXT"), "a.b");
@@ -438,17 +512,23 @@ mod tests {
         let home = env::temp_dir().join(format!("rustynotes-prefs-{}", crate::store::serial()));
         fs::create_dir(&home).unwrap();
         let path = home.join("settings.toml");
-        fs::write(&path, "notes_dir = 'Writing'\ncustom = 42\n").unwrap();
+        fs::write(
+            &path,
+            "notes_dir = 'Writing'\ncustom = 42\n[editor]\nextra = true\n",
+        )
+        .unwrap();
         let (old, _) = load(&home)?;
         let mut new = old.clone();
         new.theme = Theme::Dark;
         new.default_extension = "md".into();
+        new.editor.slash_commands = false;
         save_preferences(&home, &old, &new)?;
         assert!(load(&home)?.0 == new);
         let text = fs::read_to_string(&path).unwrap();
         let table = text.parse::<toml::Table>().unwrap();
         assert_eq!(table["notes_dir"].as_str(), Some("Writing"));
         assert_eq!(table["custom"].as_integer(), Some(42));
+        assert_eq!(table["editor"]["extra"].as_bool(), Some(true));
         assert!(save_preferences(&home, &old, &new).is_err());
         assert_eq!(fs::read_to_string(path).unwrap(), text);
         fs::remove_dir_all(home).unwrap();

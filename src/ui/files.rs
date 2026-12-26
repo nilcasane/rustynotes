@@ -90,7 +90,7 @@ impl Notes {
 
     pub(super) fn load_buffer(&mut self) {
         self.last_editor = MarkdownView::Live;
-        self.set_view(self.settings.markdown_view);
+        self.set_view(self.settings.editor_view());
         let draft = self.current().and_then(|n| n.draft.as_deref());
         let mut body =
             Buffer::new(draft.map_or_else(|| self.current().map_or("", |n| &n.body), |d| &d.text));

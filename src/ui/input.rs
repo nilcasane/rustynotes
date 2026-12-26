@@ -62,6 +62,7 @@ impl Notes {
             .iter()
             .any(|m| text.trim_start().starts_with(m));
         if checkbox
+            && self.settings.editor_options().clickable_tasks
             && self.markdown()
             && (start + 2..=start + 5).contains(&i)
             && e.click_count == 1
@@ -342,7 +343,7 @@ impl Notes {
                     }
                 }
                 (false, "enter") => {
-                    if self.markdown() {
+                    if self.markdown() && self.settings.editor_options().continue_lists {
                         self.edit().enter()
                     } else {
                         self.edit().insert("\n")
@@ -350,7 +351,7 @@ impl Notes {
                     changed = true
                 }
                 (false, "tab") if self.mode == Mode::Write => {
-                    if self.markdown() {
+                    if self.markdown() && self.settings.editor_options().indent_with_spaces {
                         self.edit().insert("    ")
                     } else {
                         self.edit().insert("\t")
@@ -391,6 +392,7 @@ impl Notes {
         }
         self.sidebar_focused = false;
         if s == "/"
+            && self.settings.editor_options().slash_commands
             && !mark
             && self.mode == Mode::Write
             && self.markdown()

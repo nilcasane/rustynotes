@@ -1,5 +1,6 @@
 //! Session snapshots for open files and untitled documents.
 //! Manual edits stay separate from the original file until the user saves.
+mod delta;
 use crate::store::{self, Note, Store};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -36,12 +37,14 @@ pub struct Draft {
     pub head: usize,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Restart {
     pub files: Vec<PathBuf>,
     pub active: Option<PathBuf>,
     pub drafts: Vec<Draft>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) patches: Vec<delta::Patch>,
     // Also accepts single-document snapshots from earlier builds.
     pub untitled: bool,
     pub draft: Option<String>,
@@ -72,7 +75,16 @@ impl Recovery {
                 "Previous session unavailable. Save your changes before quitting.",
             ));
         }
-        let text = toml::to_string(snapshot).map_err(io::Error::other)?;
+        let disk = snapshot.compact(home)?;
+        let text = toml::to_string(&disk).map_err(io::Error::other)?;
+        self.commit(home, &text)?;
+        if *self == Self::Primary {
+            disk.collect_bases(home);
+        }
+        Ok(())
+    }
+
+    fn commit(&mut self, home: &Path, text: &str) -> io::Result<()> {
         let path = home.join(FILE);
         let pending = home.join(PENDING);
         if *self == Self::Pending {
@@ -125,6 +137,9 @@ impl Recovery {
                 *warning = Some(format!("Unreadable session preserved in {backup}"));
                 continue;
             };
+            state
+                .expand(home, library)
+                .map_err(|e| io::Error::other(format!("Cannot recover {file}: {e}")))?;
             *self = slot;
             state.restore(library, notes, warning);
             return Ok(Some(Box::new(state)));

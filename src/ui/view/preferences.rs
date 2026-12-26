@@ -20,6 +20,10 @@ impl Form {
 
 #[derive(Clone, Copy)]
 enum Change {
+    SimpleEditor,
+    SlashCommands,
+    Toolbar,
+    StatusBar,
     DefaultApps,
     Section(usize),
     AutoSave,
@@ -198,8 +202,10 @@ impl Preferences {
             match key {
                 "escape" => self.change_preference(Change::Close, w, cx),
                 "w" if m.control => w.remove_window(),
-                "1" | "2" | "3" if m.control => self.section = (key.as_bytes()[0] - b'1') as usize,
-                "tab" => self.section = (self.section + if m.shift { 2 } else { 1 }) % 3,
+                "1" | "2" | "3" | "4" if m.control => {
+                    self.section = (key.as_bytes()[0] - b'1') as usize
+                }
+                "tab" => self.section = (self.section + if m.shift { 3 } else { 1 }) % 4,
                 _ => {}
             }
         }
@@ -220,6 +226,12 @@ impl Preferences {
                 return;
             }
             Change::Section(section) => self.section = section,
+            Change::SimpleEditor => prefs.draft.simple_editor = !prefs.draft.simple_editor,
+            Change::SlashCommands => {
+                prefs.draft.editor.slash_commands = !prefs.draft.editor.slash_commands
+            }
+            Change::Toolbar => prefs.draft.editor.toolbar = !prefs.draft.editor.toolbar,
+            Change::StatusBar => prefs.draft.editor.status_bar = !prefs.draft.editor.status_bar,
             Change::AutoSave => prefs.draft.autosave = !prefs.draft.autosave,
             Change::Markdown(view) => prefs.draft.markdown_view = view,
             Change::HideDefaultExtension => {
@@ -339,8 +351,13 @@ impl Preferences {
                             };
                         }
                         let resume = draft.autosave && !editor.settings.autosave;
-                        if editor.settings.markdown_view != draft.markdown_view {
-                            editor.set_view(draft.markdown_view);
+                        if editor.settings.editor_view() != draft.editor_view()
+                            || editor.settings.simple_editor != draft.simple_editor
+                        {
+                            editor.set_view(draft.editor_view());
+                        }
+                        if !draft.editor_options().slash_commands && editor.menu == Menu::Blocks {
+                            editor.mode(Mode::Write, "");
                         }
                         editor.settings = draft.clone();
                         if appearance {
@@ -681,6 +698,7 @@ impl Render for Preferences {
             ("General", "preferences"),
             ("Appearance", "theme"),
             ("Shortcuts", "keyboard"),
+            ("Editor", "live"),
         ];
         let mut nav = div().flex().flex_col().gap(px(4.)).px(px(10.)).pt(px(16.));
         for (i, (label, glyph)) in pages.iter().copied().enumerate() {
@@ -752,44 +770,94 @@ impl Render for Preferences {
                         .child(divider())
                         .child(folder),
                 ),
-            1 => content
-                .child(group("Color theme"))
-                .child(
-                    card().child(themes).child(
+            1 => {
+                content
+                    .child(group("Color theme"))
+                    .child(
+                        card().child(themes).child(
+                            div()
+                                .py(px(9.))
+                                .text_size(px(12.))
+                                .text_color(p.muted)
+                                .child(match draft.theme {
+                                    Theme::Auto => "Follow the RustyFiles theme and accent color.",
+                                    Theme::System => "Match the light or dark mode of Windows.",
+                                    Theme::Black => "Use a solid black background.",
+                                    _ => "Keep this theme when Windows changes appearance.",
+                                }),
+                        ),
+                    )
+                    .child(group("Markdown"))
+                    .when(draft.simple_editor, |d| {
+                        d.child(
+                            card()
+                                .child(row("Default view").child(
+                                    div().text_color(p.muted).child("Source · Simple mode"),
+                                )),
+                        )
+                    })
+                    .when(!draft.simple_editor, |d| {
+                        d.child(card().child(row("Default view").children(
+                            MarkdownView::OPTIONS.map(|(view, label)| {
+                                button(label, Change::Markdown(view), draft.markdown_view == view)
+                                    .child(label)
+                            }),
+                        )))
+                    })
+                    .child(group("Window"))
+                    .child(card().child(row("Transparency").child(toggle(
+                        "mica",
+                        Change::Transparency,
+                        draft.mica,
+                    ))))
+                    .child(
                         div()
-                            .py(px(9.))
+                            .mt(px(9.))
                             .text_size(px(12.))
                             .text_color(p.muted)
-                            .child(match draft.theme {
-                                Theme::Auto => "Follow the RustyFiles theme and accent color.",
-                                Theme::System => "Match the light or dark mode of Windows.",
-                                Theme::Black => "Use a solid black background.",
-                                _ => "Keep this theme when Windows changes appearance.",
-                            }),
-                    ),
-                )
-                .child(group("Markdown"))
+                            .child("Backdrop effects depend on the theme and Windows settings."),
+                    )
+            }
+            3 => content
+                .pt(px(16.))
                 .child(
-                    card().child(row("Default view").children(MarkdownView::OPTIONS.map(
-                        |(view, label)| {
-                            button(label, Change::Markdown(view), draft.markdown_view == view)
-                                .child(label)
-                        },
-                    ))),
+                    card()
+                        .child(row("Simple mode").child(toggle(
+                            "simple-editor",
+                            Change::SimpleEditor,
+                            draft.simple_editor,
+                        )))
+                        .child(
+                            div()
+                                .pb(px(10.))
+                                .text_size(px(12.))
+                                .text_color(p.muted)
+                                .child("Edit Markdown as plain text and hide extra controls."),
+                        ),
                 )
-                .child(group("Window"))
-                .child(card().child(row("Transparency").child(toggle(
-                    "mica",
-                    Change::Transparency,
-                    draft.mica,
-                ))))
-                .child(
-                    div()
-                        .mt(px(9.))
-                        .text_size(px(12.))
-                        .text_color(p.muted)
-                        .child("Backdrop effects depend on the theme and Windows settings."),
-                ),
+                .when(!draft.simple_editor, |d| {
+                    d.child(
+                        card()
+                            .mt(px(14.))
+                            .child(row("Open block menu with /").child(toggle(
+                                "slash-commands",
+                                Change::SlashCommands,
+                                draft.editor.slash_commands,
+                            )))
+                            .child(divider())
+                            .child(row("Formatting toolbar").child(toggle(
+                                "format-toolbar",
+                                Change::Toolbar,
+                                draft.editor.toolbar,
+                            )))
+                            .child(divider())
+                            .child(row("Status bar").child(toggle(
+                                "status-bar",
+                                Change::StatusBar,
+                                draft.editor.status_bar,
+                            ))),
+                    )
+                }),
             _ => {
                 let mut keys = card();
                 for (i, (cmd, label, _)) in shortcuts::commands().enumerate() {

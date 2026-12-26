@@ -274,7 +274,7 @@ impl Builder<'_, '_> {
                         .overflow_x_scroll()
                         .child(grid),
                 );
-                if active {
+                if active && self.app.settings.editor_options().table_controls {
                     let handle = div()
                         .id(("table-tools", start))
                         .absolute()
@@ -324,7 +324,13 @@ impl Builder<'_, '_> {
                         frame = frame.child(add);
                     }
                 }
-                body = body.child(frame.mb(px(22.)));
+                body = body.child(frame.mb(px(
+                    if self.app.settings.editor_options().table_controls {
+                        22.
+                    } else {
+                        6.
+                    },
+                )));
                 start = table.range.end;
                 if !self.app.body.text[..start].ends_with('\n') {
                     start += self.app.body.text[start..]

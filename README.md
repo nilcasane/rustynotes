@@ -10,7 +10,7 @@ The per-user installer adds `rustynotes` to your user PATH. Open a new terminal 
 
 ## Install
 
-1. Use `rustynotes-0.1.3-x64.zip` on a Windows 11 x64 machine. Compare its SHA-256 with the accompanying `.zip.sha256` from a trusted source.
+1. Download `rustynotes-0.1.3-x64.zip` for Windows 11 on Intel or AMD, or `rustynotes-0.1.3-arm64.zip` for Windows 11 on Arm. Compare its SHA-256 with the accompanying `.zip.sha256` from a trusted source.
 2. Extract the archive to a permanent folder and run `rustynotes.exe`. The local build is unsigned.
 3. Start typing. An empty workspace creates a file on the first edit. Click the title to rename it. Click the leftmost icon to show the note list.
 4. The close button closes a standalone file or hides the library. Use the tray icon or launch the executable again to bring it back. To exit, use **Ctrl+Q** or **Quit** in the tray menu.
@@ -26,7 +26,7 @@ Expand-Archive $zip -DestinationPath .\RustyNotes
 
 To update a standalone copy, quit RustyNotes with **Ctrl+Q**, extract the new ZIP and start the new executable. For a versioned RustyFiles installation, opening the newer version requests a clean handoff from the older version in the same add-on folder. If the handoff fails, check the previous window before retrying. The source checkout does not register RustyNotes in the RustyFiles catalog.
 
-Before removing a standalone installation, run `rustynotes.exe --uninstall` and wait for a successful exit. This clears the installation's optional startup entry and keeps notes and preferences. Unsaved text is stored in the profile's `restart.toml` for recovery on the next launch. Save or discard sensitive drafts yourself before removal if you do not want them retained.
+Before removing a standalone installation, run `rustynotes.exe --uninstall` and wait for a successful exit. This clears the installation's optional startup entry and keeps notes and preferences. Recovery data stays in the profile under `restart.toml` and `draft-bases/`. Save or discard sensitive drafts yourself before removal if you do not want them retained.
 
 ## Open and save text files
 
@@ -50,6 +50,8 @@ RustyNotes detects UTF-8 with or without a BOM, UTF-16 LE/BE with a BOM and fall
 Hover over a toolbar control to see its action and keyboard shortcut. In a TXT file, a Markdown command such as **Ctrl+B** offers to convert the document and apply the formatting to your selection. **Enter** accepts and **Esc** cancels. A library note is renamed to `.md`. For an external TXT file, RustyNotes creates a Markdown copy next to the original. Existing files are never replaced during conversion. Untitled drafts switch format without requiring a filename.
 
 Markdown styling applies to `.md`, `.markdown`, `.mdown`, `.mkd` and `.mdx`. Headings, emphasis, strong text, code spans, fenced code, lists and completed tasks are styled in place. Enter continues a list, and Enter on an empty marker exits it. Click the brackets of a task to toggle it. Other files use literal text, tabs and line breaks.
+
+**Preferences → Editor** lets you toggle the slash menu, formatting toolbar and status bar. **Simple mode** hides extra controls and displays Markdown as plain text. Turn it off to restore your previous settings. Errors remain visible.
 
 Use the three view buttons at the right of the Markdown toolbar to choose **Live**, **Source** or **Preview**. Set the default under **Preferences → Appearance → Markdown**. Live shows formatting as you type. Source exposes every delimiter. Preview is read-only.
 
@@ -118,7 +120,7 @@ autosave = true
 - Startup is opt-in. When enabled the program registers its current executable with `--resident` in the current user's Run key. Turning it off removes the entry for this installation immediately.
 - Set `RUSTYNOTES_HOME` to isolate the entire profile for development. This also suppresses startup registration.
 
-The library indexes common text types directly inside the notes folder, including Markdown, TXT, logs, CSV, configuration and source files. The full list is in `src/document.rs` in the source checkout. Unlisted types can still be opened explicitly as standalone files. Titles hide only the final `.txt` extension. Rename and Save As show the actual filename. Unreadable notes are skipped with a warning. Subfolders are excluded. Use **Ctrl+R** after external edits.
+The library indexes common text types directly inside the notes folder, including Markdown, TXT, logs, CSV, configuration and source files. The full list is in `src/document.rs` in the source checkout. Unlisted types can still be opened explicitly as standalone files. Titles hide the extension of the default format unless you change this in **Preferences → General**. Rename and Save As show the actual filename. Unreadable notes are skipped with a warning. Subfolders are excluded. Use **Ctrl+R** after external edits.
 
 The disk worker coalesces library edits over 240 ms and syncs a temporary file in the destination folder before replacing a document. Switching notes and quitting wait for pending writes. A crash can lose changes still in memory. An interrupted write may leave a `.rustynotes-*.tmp` file in the same folder. Compare it with the document before recovering it.
 
@@ -160,7 +162,7 @@ cargo build --locked --release
 .\scripts\package.ps1
 ```
 
-For a local rebuild while RustyNotes is running, use `.\scripts\rebuild.ps1`. It builds a staged executable first, then requests a safe restart. The active profile's `restart.toml` stores open paths and unsaved standalone text in plain text, including the original text for conflict detection. If the original file changed or disappeared, the draft opens as an untitled document. Saving or discarding a draft removes its recovery text on the next successful snapshot.
+For a local rebuild while RustyNotes is running, use `.\scripts\rebuild.ps1`. It builds a staged executable first, then requests a safe restart. The active profile's `restart.toml` stores open paths, edits to existing documents and full text for untitled drafts. A compressed copy of each distinct original is written once to `draft-bases/` and reused across checkpoints. Keep both together when backing up the profile. Recovery data is not encrypted. Save pending edits before downgrading to a build that cannot read these changes. If the original file changed or disappeared, the draft opens as an untitled document. Saving or discarding a draft removes its recovery text on the next successful snapshot.
 
 If another application locks a previously loaded `restart.toml`, RustyNotes saves the latest session to `restart.pending.toml` in the same profile. This file takes priority at startup. The next successful save after the lock clears moves it back to `restart.toml`. Both files can contain private text while the lock lasts.
 
@@ -173,6 +175,10 @@ The package script checks the Windows version metadata and PE architecture, then
 The [Windows release workflow](.github/workflows/release.yml) follows the [RustyGroups release process](https://github.com/k1rkman/rustygroups/blob/main/.github/workflows/release.yml). A manual run builds downloadable artifacts only. Pushing a tag such as `v0.1.3` that matches `Cargo.toml` triggers publication after the x64 tests and both Windows builds succeed.
 
 GitHub Actions verifies the size and SHA-256 of each ZIP and publishes the x64 and ARM64 archives, checksums, icon and combined `addons-entry.json` in a single release. Use that release's JSON for the RustyFiles catalog. Locally packaged ZIPs can have different hashes.
+
+For the first RustyFiles submission, run `./scripts/prepare-rustyfiles-pr.ps1` in PowerShell 7 after the tagged workflow succeeds. It checks the workflow, uploader, downloads and catalog metadata, then writes a patch and PR draft under `target/rustyfiles-pr/v<version>`. Apply the patch to a clean RustyFiles checkout and follow the [catalog test instructions](https://github.com/gelenmedya/rustyfiles/blob/main/docs/addons.md#the-list-entry). Record actual results in the draft before submitting.
+
+To review the wording before publication, package x64 with `-Repository nilcasane/rustynotes -OutputDirectory target/rustyfiles-pr/local`, then run the preparation script with `-Preview`. This local preview uses unpublished URLs and local hashes. Never submit it.
 
 The Windows icon uses the two SVGs in `assets`. Run `cargo run --locked --example make_icon` after changing the artwork to regenerate the multi-size ICO and catalog PNG.
 

@@ -2,12 +2,25 @@
 
 ## 0.1.3
 
-- Keep tray commands and shutdown available when the editor is hidden.
-- Customize command shortcuts, restore individual defaults and switch the global shortcut off without forgetting its binding.
-- Apply preferences immediately, including the global shortcut, Windows startup and library folder.
-- Open a separate Preferences window with Ctrl+, and browse General, Appearance and Shortcuts.
-- Turn off Auto-save to keep library edits as recoverable drafts until Ctrl+S.
-- Preserve new drafts and allow a safe restart when another app prevents replacing the current session file.
+### Editor
+
+- Edit Markdown tables and links in Live view, switch to Source or select and copy text from Preview.
+- Type `/` to insert a block or turn on Simple mode to write without menus and formatting controls.
+- Resize the notes sidebar and choose which file extensions appear in titles.
+
+### Preferences and Windows
+
+- Open Preferences with **Ctrl+,**. Changes apply immediately, including the notes folder and startup settings.
+- Use **Win+Shift+N** to show or hide RustyNotes by default. Customize shortcuts, restore individual defaults or disable the launcher.
+- Install for your Windows account to use the Start menu, Open with and the `rustynotes` command.
+- Use tray commands and quit even when the editor is hidden.
+
+### Saving and recovery
+
+- Turn off auto-save to keep library edits as recoverable drafts until you press **Ctrl+S**.
+- Pending edits to existing files share a compressed copy of each original. RustyNotes verifies the recovered text before opening it and keeps a separate session file if another app locks the primary one.
+
+**Before downgrading**, save pending edits. Older versions cannot read the new draft format.
 
 ## 0.1.2
 

@@ -524,7 +524,8 @@ impl Notes {
         if text.ends_with('\n') {
             text.push(' ')
         }
-        let spans = if body && self.markdown() {
+        let spans = if body && self.markdown() && self.settings.editor_options().source_highlighting
+        {
             markdown::spans(&text)
         } else {
             vec![]
@@ -678,7 +679,9 @@ impl Notes {
                         } else {
                             app.active == Some(index)
                         };
-                        let height = 60. + 36. * (app.look.scale - 1.).max(0.);
+                        let previews = app.settings.editor_options().note_previews;
+                        let height = (if previews { 60. } else { 39. })
+                            + 36. * (app.look.scale - 1.).max(0.);
                         div().h(px(height + 3.)).child(
                             div()
                                 .id(("note", i))
@@ -713,25 +716,27 @@ impl Notes {
                                             )))
                                         }),
                                 )
-                                .child(
-                                    div()
-                                        .mt(px(3.))
-                                        .text_size(px(12. * app.look.scale))
-                                        .truncate()
-                                        .text_color(p.muted)
-                                        .child(if note.scratch {
-                                            "New file".to_string()
-                                        } else if note.external {
-                                            note.path
-                                                .parent()
-                                                .map(|p| p.display().to_string())
-                                                .unwrap_or_default()
-                                        } else if note.preview.is_empty() {
-                                            "Empty note".to_string()
-                                        } else {
-                                            note.preview.clone()
-                                        }),
-                                )
+                                .when(previews, |d| {
+                                    d.child(
+                                        div()
+                                            .mt(px(3.))
+                                            .text_size(px(12. * app.look.scale))
+                                            .truncate()
+                                            .text_color(p.muted)
+                                            .child(if note.scratch {
+                                                "New file".to_string()
+                                            } else if note.external {
+                                                note.path
+                                                    .parent()
+                                                    .map(|p| p.display().to_string())
+                                                    .unwrap_or_default()
+                                            } else if note.preview.is_empty() {
+                                                "Empty note".to_string()
+                                            } else {
+                                                note.preview.clone()
+                                            }),
+                                    )
+                                })
                                 .on_click({
                                     let this = entity.clone();
                                     let path = note.path.clone();
@@ -1105,7 +1110,8 @@ impl Render for Notes {
             .h_full()
             .bg(p.content)
             .rounded(px(10.));
-        if self.can_run(Cmd::Bold) {
+        let options = self.settings.editor_options();
+        if options.toolbar && (self.markdown() || options.text_toolbar) && self.can_run(Cmd::Bold) {
             document = document.child(self.format_bar(p, editor_width < px(400.), cx));
         }
         let editor = if let Some(preview) = &mut self.preview {
@@ -1216,7 +1222,11 @@ impl Render for Notes {
                         .on_click(cx.listener(|s, _, _, cx| s.run(Cmd::Palette, cx))),
                 )
         }
-        root = root.child(main.child(document.child(editor))).child(footer);
+        root = root
+            .child(main.child(document.child(editor)))
+            .when(options.status_bar || self.error.is_some(), |d| {
+                d.child(footer)
+            });
         if matches!(
             self.mode,
             Mode::Palette
