@@ -42,9 +42,11 @@ impl Notes {
                             app.theme = look.theme.unwrap_or(Theme::System);
                         }
                         app.look = look;
+                        app.sync_lang();
                         app.layout = None;
                         app.reveal = true;
                         app.apply_material(w, cx);
+                        cx.defer(view::refresh_preferences);
                         cx.notify();
                     })
                     .is_err()

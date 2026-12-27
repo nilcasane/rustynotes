@@ -78,16 +78,16 @@ pub(super) fn assign(
                 | "Shift+F3"
                 | "Alt+F4"
         ) {
-            return Err("Reserved for editing or window controls.".into());
+            return Err(crate::i18n::strings().err_shortcut_reserved.into());
         }
         if target.is_some() && same(settings.global_key(), name) {
-            return Err("Already used by the Launcher shortcut.".into());
+            return Err(crate::i18n::strings().err_shortcut_used_by_launcher.into());
         }
         if (target.is_some() || settings.hotkey_enabled)
-            && let Some((_, label, _)) =
+            && let Some((cmd, _, _)) =
                 commands().find(|&(cmd, _, _)| Some(cmd) != target && same(cmd.key(settings), name))
         {
-            return Err(format!("Already used by {label}."));
+            return Err(crate::i18n::fmt_already_used_by(cmd.label()));
         }
     }
     match target {

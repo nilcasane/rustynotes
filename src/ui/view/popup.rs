@@ -3,40 +3,67 @@ use TableAction::*;
 
 // Keep each heading in its first result so keyboard scroll indices stay aligned.
 fn item(cmd: Cmd) -> (&'static str, &'static str, &'static str, &'static str) {
+    let t = crate::i18n::strings();
     match cmd {
         Cmd::Heading(n) => (
-            "Basic blocks",
+            t.popup_sec_basic_blocks,
             "",
             [
-                "Text",
-                "Heading 1",
-                "Heading 2",
-                "Heading 3",
-                "Heading 4",
-                "Heading 5",
-                "Heading 6",
+                t.popup_text,
+                t.cmd_heading_1,
+                t.cmd_heading_2,
+                t.cmd_heading_3,
+                t.cmd_heading_4,
+                t.cmd_heading_5,
+                t.cmd_heading_6,
             ][n],
             ["", "#", "##", "###", "####", "#####", "######"][n],
         ),
-        Cmd::Bullet => ("Lists & blocks", "bullet", "Bulleted list", "-"),
-        Cmd::Check => ("Lists & blocks", "checklist", "To-do list", "[ ]"),
-        Cmd::Table => ("Lists & blocks", "table", "Table", ""),
-        Cmd::Code => ("Lists & blocks", "code", "Code block", "```"),
-        Cmd::Link => ("Inline", "link", "Link", ""),
-        Cmd::Bold => ("Inline", "bold", "Bold", "**"),
-        Cmd::Italic => ("Inline", "italic", "Italic", "*"),
-        Cmd::Grid(InsertRow) => ("Table", "add-row", "Insert row below", ""),
-        Cmd::Grid(InsertColumn) => ("Table", "add-col", "Insert column right", ""),
-        Cmd::Grid(HideHeader | ShowHeader) => ("Table", "header-row", "Header row", ""),
-        Cmd::Grid(Promote) => ("Table", "promote", "Make this row the header", ""),
-        Cmd::Grid(Left) => ("Column alignment", "align-left", "Left", ""),
-        Cmd::Grid(Center) => ("Column alignment", "align-center", "Center", ""),
-        Cmd::Grid(Right) => ("Column alignment", "align-right", "Right", ""),
-        Cmd::Grid(DeleteRow) => ("Remove", "trash", "Delete row", ""),
-        Cmd::Grid(DeleteColumn) => ("Remove", "trash", "Delete column", ""),
-        Cmd::Grid(DeleteTable) => ("Remove", "trash", "Delete table", ""),
+        Cmd::Bullet => (
+            t.popup_sec_lists_blocks,
+            "bullet",
+            t.popup_bulleted_list,
+            "-",
+        ),
+        Cmd::Check => (
+            t.popup_sec_lists_blocks,
+            "checklist",
+            t.popup_todo_list,
+            "[ ]",
+        ),
+        Cmd::Table => (t.popup_sec_lists_blocks, "table", t.popup_table, ""),
+        Cmd::Code => (t.popup_sec_lists_blocks, "code", t.cmd_code, "```"),
+        Cmd::Link => (t.popup_sec_inline, "link", t.popup_link, ""),
+        Cmd::Bold => (t.popup_sec_inline, "bold", t.cmd_bold, "**"),
+        Cmd::Italic => (t.popup_sec_inline, "italic", t.cmd_italic, "*"),
+        Cmd::Grid(InsertRow) => (t.popup_sec_table, "add-row", t.cmd_insert_row, ""),
+        Cmd::Grid(InsertColumn) => (t.popup_sec_table, "add-col", t.popup_insert_col_right, ""),
+        Cmd::Grid(HideHeader | ShowHeader) => {
+            (t.popup_sec_table, "header-row", t.popup_header_row, "")
+        }
+        Cmd::Grid(Promote) => (t.popup_sec_table, "promote", t.popup_make_row_header, ""),
+        Cmd::Grid(Left) => (t.popup_sec_column_alignment, "align-left", t.popup_left, ""),
+        Cmd::Grid(Center) => (
+            t.popup_sec_column_alignment,
+            "align-center",
+            t.popup_center,
+            "",
+        ),
+        Cmd::Grid(Right) => (
+            t.popup_sec_column_alignment,
+            "align-right",
+            t.popup_right,
+            "",
+        ),
+        Cmd::Grid(DeleteRow) => (t.popup_sec_remove, "trash", t.cmd_delete_row, ""),
+        Cmd::Grid(DeleteColumn) => (t.popup_sec_remove, "trash", t.cmd_delete_column, ""),
+        Cmd::Grid(DeleteTable) => (t.popup_sec_remove, "trash", t.cmd_delete_table, ""),
         _ => unreachable!("Only contextual commands appear here"),
     }
+}
+
+pub(in crate::ui) fn popup_label(cmd: Cmd) -> &'static str {
+    item(cmd).2
 }
 
 impl Notes {
@@ -84,7 +111,7 @@ impl Notes {
                         .text_color(p.muted)
                         .when(i > 0, |d| d.mt(px(4.)).border_t_1().border_color(p.hover))
                         .child(if self.menu == Menu::Headings {
-                            "Text style"
+                            crate::i18n::strings().popup_sec_text_style
                         } else {
                             section
                         }),
@@ -163,7 +190,7 @@ impl Notes {
                 div()
                     .p(px(9.))
                     .text_color(p.muted)
-                    .child("No matching actions"),
+                    .child(crate::i18n::strings().no_matching_actions),
             );
         }
         let search = div()

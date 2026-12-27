@@ -107,8 +107,7 @@ impl Notes {
             && !n.scratch
             && self.index_for_path(&n.path.with_extension("md")).is_some()
         {
-            self.error =
-                Some("That Markdown file is already open. Choose a different name first.".into());
+            self.error = Some(crate::i18n::strings().err_markdown_already_open.into());
             cx.notify();
             return;
         }
@@ -162,7 +161,7 @@ impl Notes {
             self.error = None;
             self.reveal = true
         } else {
-            self.error = Some("Text not found".into())
+            self.error = Some(crate::i18n::strings().err_text_not_found.into())
         }
     }
     pub(super) fn manual(&self) -> bool {
@@ -187,7 +186,7 @@ impl Notes {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("Open".into()),
+            prompt: Some(crate::i18n::strings().prompt_open.into()),
         });
         cx.spawn(async move |this, cx| {
             let selection = response.await;
@@ -196,7 +195,7 @@ impl Notes {
                     Ok(Ok(Some(paths))) => s.open_paths(&paths, cx),
                     Ok(Ok(None)) => {}
                     Ok(Err(e)) => s.error = Some(e.to_string()),
-                    Err(_) => s.error = Some("The file picker closed unexpectedly.".into()),
+                    Err(_) => s.error = Some(crate::i18n::strings().err_file_picker_closed.into()),
                 }
                 cx.notify()
             });
@@ -241,7 +240,7 @@ impl Notes {
                     result => {
                         s.pending.clear();
                         if !matches!(result, Ok(Ok(None))) {
-                            s.error = Some("Could not choose a save location.".into())
+                            s.error = Some(crate::i18n::strings().err_choose_save_location.into())
                         }
                         if !s.manual() {
                             s.flush(cx)
@@ -262,7 +261,7 @@ impl Notes {
                 return;
             }
             self.pending.clear();
-            self.error = Some("That file is already open. Choose a different name.".into());
+            self.error = Some(crate::i18n::strings().err_file_already_open.into());
             return;
         }
         let format = self.current().map_or_else(Format::plain, |n| n.format);

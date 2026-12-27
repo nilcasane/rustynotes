@@ -16,6 +16,7 @@ pub struct Look {
     pub accent: Option<u32>,
     pub backdrop: String,
     pub font: Option<String>,
+    pub language: Option<String>,
     pub reduce_motion: bool,
     pub legacy: toml::Table,
     pub scale: f32,
@@ -29,6 +30,7 @@ struct Published {
     theme: Option<Theme>,
     font: String,
     accent: String,
+    language: Option<String>,
     text_percent: Option<u16>,
     material: String,
     colors: HashMap<String, String>,
@@ -106,6 +108,10 @@ impl Look {
             accent: rgba(&p.accent).map(|c| c >> 8),
             backdrop: p.material,
             font: (!p.font.trim().is_empty()).then_some(p.font),
+            language: p
+                .language
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
             scale: p.text_percent.unwrap_or(100).clamp(75, 125) as f32 / 100.,
             colors: p
                 .colors
@@ -169,7 +175,7 @@ mod tests {
     #[test]
     fn host_palette_keeps_alpha_and_known_fields() {
         let look = Look::parse(
-            r##"{"theme":"dark","material":"glass","font":"Segoe UI","text_percent":112,
+            r##"{"theme":"dark","material":"glass","font":"Segoe UI","language":"ko-KR","text_percent":112,
             "accent":"#29F7FF","colors":{"window":"#20202066","text":"#ffffff","bad":"#123"},
             "glass":{"frost":101,"surface":50},"future":1}"##,
         )
@@ -178,6 +184,7 @@ mod tests {
         assert_eq!(look.colors["text"], 0xffffffff);
         assert!(!look.colors.contains_key("bad"));
         assert_eq!(look.accent, Some(0x29f7ff));
+        assert_eq!(look.language.as_deref(), Some("ko-KR"));
         assert_eq!(look.scale, 1.12);
         assert_eq!(look.glass.params().frost, 100.);
         assert_eq!(look.glass.washes(true), (0.18, 0.22));
@@ -188,7 +195,10 @@ mod tests {
     fn incomplete_snapshot_does_not_replace_the_last_look() {
         assert!(Look::parse("{}").is_none());
         assert!(Look::parse("{").is_none());
-        let look = Look::parse(r#"{"theme":"light","glass":null,"material":"mica_alt"}"#).unwrap();
+        let look =
+            Look::parse(r#"{"theme":"light","glass":null,"language":null,"material":"mica_alt"}"#)
+                .unwrap();
+        assert_eq!(look.language, None);
         assert_eq!(
             look.background(Theme::Light, true),
             Background::MicaAltBackdrop

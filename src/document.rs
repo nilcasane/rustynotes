@@ -131,7 +131,7 @@ impl Format {
     pub fn check_prefix(raw: &[u8]) -> io::Result<()> {
         let utf16 = raw.starts_with(b"\xff\xfe") || raw.starts_with(b"\xfe\xff");
         if !utf16 && raw.contains(&0) {
-            return Err(invalid("Binary data or missing UTF-16 BOM."));
+            return Err(invalid(crate::i18n::strings().err_binary_or_missing_bom));
         }
         if [
             b"%PDF-".as_slice(),
@@ -148,7 +148,7 @@ impl Format {
         .iter()
         .any(|sig| raw.starts_with(sig))
         {
-            return Err(invalid("This file is not plain text."));
+            return Err(invalid(crate::i18n::strings().err_not_plain_text));
         }
         Ok(())
     }
@@ -157,7 +157,7 @@ impl Format {
         let (encoding, text) = if raw.starts_with(b"\xff\xfe") || raw.starts_with(b"\xfe\xff") {
             let little = raw[0] == 0xff;
             if !raw.len().is_multiple_of(2) {
-                return Err(invalid("Incomplete UTF-16 file."));
+                return Err(invalid(crate::i18n::strings().err_incomplete_utf16));
             }
             let words = raw[2..].as_chunks::<2>().0.iter().map(|p| {
                 if little {
@@ -168,13 +168,13 @@ impl Format {
             });
             let text = char::decode_utf16(words)
                 .collect::<Result<String, _>>()
-                .map_err(|_| invalid("Invalid UTF-16 file."))?;
+                .map_err(|_| invalid(crate::i18n::strings().err_invalid_utf16))?;
             (if little { Encoding::Le } else { Encoding::Be }, text)
         } else if let Some(data) = raw.strip_prefix(b"\xef\xbb\xbf") {
             (
                 Encoding::Utf8Bom,
                 std::str::from_utf8(data)
-                    .map_err(|_| invalid("Invalid UTF-8 file."))?
+                    .map_err(|_| invalid(crate::i18n::strings().err_invalid_utf8))?
                     .to_owned(),
             )
         } else if let Ok(s) = std::str::from_utf8(raw) {
@@ -234,11 +234,13 @@ impl Format {
                 for c in text.chars() {
                     let b = match c {
                         '\0'..='\u{7f}' | '\u{a0}'..='\u{ff}' => c as u8,
-                        _ => WESTERN.iter().position(|&w| w == c)
+                        _ => WESTERN
+                            .iter()
+                            .position(|&w| w == c)
                             .map(|i| 128 + i as u8)
-                            .ok_or_else(|| invalid(
-                                "Character outside Windows-1252. Use Save as to create a UTF-8 file.",
-                            ))?,
+                            .ok_or_else(|| {
+                                invalid(crate::i18n::strings().err_outside_windows1252)
+                            })?,
                     };
                     bytes.push(b)
                 }
@@ -253,9 +255,7 @@ fn validate_text(text: &str) -> io::Result<()> {
         .chars()
         .any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\r' | '\u{c}'))
     {
-        return Err(invalid(
-            "Binary data or unsupported encoding. Open a plain text file.",
-        ));
+        return Err(invalid(crate::i18n::strings().err_binary_or_unsupported));
     }
     Ok(())
 }

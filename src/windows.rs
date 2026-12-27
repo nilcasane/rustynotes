@@ -192,12 +192,12 @@ pub fn acquire(
             std::thread::sleep(std::time::Duration::from_millis(30))
         }
         if ctx.window.is_null() {
-            return Err("The running instance is still starting".into());
+            return Err(crate::i18n::strings().err_instance_starting.into());
         }
         let mut pid = 0;
         GetWindowThreadProcessId(ctx.window, &mut pid);
         if matches!(request, Request::Restart(expected) if *expected != pid) {
-            return Err("Another RustyNotes profile owns this window. Restart cancelled.".into());
+            return Err(crate::i18n::strings().err_other_profile_owns_window.into());
         }
         let uninstall = *request == Request::Uninstall;
         let mut restart = matches!(request, Request::Restart(_)).then_some(pid);
@@ -222,13 +222,13 @@ pub fn acquire(
                     let in_progress = GetLastError() == ERROR_ALREADY_EXISTS;
                     let lock = OwnedHandle::from_raw_handle(lock);
                     if in_progress {
-                        return Err("RustyNotes is already restarting. Try again shortly.".into());
+                        return Err(crate::i18n::strings().err_already_restarting.into());
                     }
                     takeover = Some((process, lock));
                     restart = Some(pid);
                 }
             } else if uninstall {
-                return Err("Could not verify the running installation.".into());
+                return Err(crate::i18n::strings().err_verify_installation.into());
             }
         }
         AllowSetForegroundWindow(pid);
@@ -263,7 +263,7 @@ pub fn acquire(
         ) == 0
             || response != 1
         {
-            return Err("The running instance could not accept this command".into());
+            return Err(crate::i18n::strings().err_instance_reject_command.into());
         }
         if let Some((process, _lock)) = takeover {
             let timeout = if uninstall { 3500 } else { 10000 };
@@ -272,7 +272,7 @@ pub fn acquire(
                 || GetExitCodeProcess(process.as_raw_handle(), &mut status) == 0
                 || status != 0
             {
-                return Err("RustyNotes could not confirm a clean shutdown. Check the previous window and try again.".into());
+                return Err(crate::i18n::strings().err_confirm_shutdown.into());
             }
             if !uninstall {
                 return Ok(Some(instance));
@@ -320,12 +320,13 @@ fn menu(hwnd: HWND) {
         if menu.is_null() {
             return;
         }
+        let t = crate::i18n::strings();
         for (i, label) in [
-            "Show RustyNotes",
-            "New note",
-            "Search notes",
-            "Settings",
-            "Quit",
+            t.tray_show,
+            t.tray_new_note,
+            t.tray_search_notes,
+            t.tray_settings,
+            t.tray_quit,
         ]
         .iter()
         .enumerate()
@@ -501,14 +502,12 @@ impl Native {
             SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, large_icon as isize);
             SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, small_icon as isize);
             if Shell_NotifyIconW(NIM_ADD, &data) == 0 {
-                error = Some("Tray unavailable. Run RustyNotes again to show it.".into());
+                error = Some(crate::i18n::strings().err_tray_unavailable.into());
             }
             if !spec.is_empty()
                 && !hotkey(spec).is_some_and(|(m, k)| RegisterHotKey(hwnd, 1, m, k) != 0)
             {
-                error = Some(format!(
-                    "Hotkey {spec} unavailable. Open Preferences (Ctrl+,)."
-                ))
+                error = Some(crate::i18n::fmt_hotkey_unavailable(spec))
             }
         }
         Ok((
@@ -526,9 +525,9 @@ impl Native {
         if spec.is_empty() {
             return Ok(());
         }
-        let (mods, key) = hotkey(spec).ok_or("Invalid shortcut.")?;
+        let (mods, key) = hotkey(spec).ok_or(crate::i18n::strings().err_invalid_shortcut)?;
         if unsafe { RegisterHotKey(self.hwnd, 3 - self.hotkey_id, mods, key) } == 0 {
-            return Err(format!("{spec} is unavailable. Try another shortcut."));
+            return Err(crate::i18n::fmt_shortcut_unavailable(spec));
         }
         Ok(())
     }

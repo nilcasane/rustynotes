@@ -72,7 +72,7 @@ impl Recovery {
                 return Ok(());
             }
             return Err(io::Error::other(
-                "Previous session unavailable. Save your changes before quitting.",
+                crate::i18n::strings().err_previous_session_unavailable,
             ));
         }
         let disk = snapshot.compact(home)?;
@@ -125,7 +125,7 @@ impl Recovery {
             let bytes = match fs::read(&path) {
                 Ok(bytes) => bytes,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(io::Error::other(format!("Could not read {file}: {e}"))),
+                Err(e) => return Err(io::Error::other(crate::i18n::fmt_could_not_read(file, e))),
             };
             let Some(mut state) = std::str::from_utf8(&bytes)
                 .ok()
@@ -133,13 +133,13 @@ impl Recovery {
             else {
                 let backup = format!("restart-{}.toml", store::serial());
                 store::move_file(&path, &home.join(&backup), false)
-                    .map_err(|e| io::Error::other(format!("Could not preserve {file}: {e}")))?;
-                *warning = Some(format!("Unreadable session preserved in {backup}"));
+                    .map_err(|e| io::Error::other(crate::i18n::fmt_could_not_preserve(file, e)))?;
+                *warning = Some(crate::i18n::fmt_unreadable_session(&backup));
                 continue;
             };
             state
                 .expand(home, library)
-                .map_err(|e| io::Error::other(format!("Cannot recover {file}: {e}")))?;
+                .map_err(|e| io::Error::other(crate::i18n::fmt_cannot_recover(file, e)))?;
             *self = slot;
             state.restore(library, notes, warning);
             return Ok(Some(Box::new(state)));
@@ -157,7 +157,7 @@ impl Restart {
             }
             match library.open(path) {
                 Ok(n) => notes.push(n),
-                Err(e) => *warning = Some(format!("Could not reopen {}: {e}", path.display())),
+                Err(e) => *warning = Some(crate::i18n::fmt_could_not_reopen(path.display(), e)),
             }
         }
         let selected = self.active.clone();
@@ -180,7 +180,7 @@ impl Restart {
             }
             // Missing, changed or moved into the library: recover without a save target.
             if draft.original.is_some() {
-                *warning = Some("The original changed or is unavailable. Recovered edits as an untitled document.".into());
+                *warning = Some(crate::i18n::strings().warn_recovered_untitled.into());
             }
             let ext = if crate::document::markdown(&draft.path) {
                 "md"
@@ -218,10 +218,7 @@ impl Restart {
             if !unchanged {
                 self.untitled = true;
                 self.active = None;
-                *warning = Some(
-                    "Could not safely restore the original. Your edits opened as a new document."
-                        .into(),
-                );
+                *warning = Some(crate::i18n::strings().warn_restored_as_new.into());
             }
         }
     }

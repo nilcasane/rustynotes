@@ -8,7 +8,10 @@ use crate::{
     markdown::{self, Kind},
 };
 pub(super) use live::LiveLayout;
-pub(super) use preferences::{capture_global, open_preferences, pin_preferences};
+pub(super) use popup::popup_label;
+pub(super) use preferences::{
+    capture_global, open_preferences, pin_preferences, refresh_preferences,
+};
 pub(super) use preview::ReadingView;
 use std::ops::Range;
 
@@ -269,18 +272,16 @@ fn action_hint(
     cmd: Cmd,
     active: bool,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + use<> {
-    let label = shortcuts::commands()
-        .find(|&(c, _, _)| c == cmd)
-        .map_or("RustyNotes", |(_, label, _)| label);
+    let t = crate::i18n::strings();
     let keys = SharedString::from(cmd.key(settings).to_owned());
     let label = match cmd {
-        Cmd::Headings => "Headings",
-        Cmd::TableMenu => "Table options",
-        Cmd::Pin if active => "Unpin window",
-        Cmd::Pin => "Keep on top",
-        Cmd::Sidebar if active => "Hide sidebar",
-        Cmd::Sidebar => "Show sidebar",
-        _ => label,
+        Cmd::Headings => t.hint_headings,
+        Cmd::TableMenu => t.hint_table_options,
+        Cmd::Pin if active => t.hint_unpin_window,
+        Cmd::Pin => t.hint_keep_on_top,
+        Cmd::Sidebar if active => t.hint_hide_sidebar,
+        Cmd::Sidebar => t.hint_show_sidebar,
+        _ => cmd.label(),
     };
     move |_, cx| cx.new(|_| Hint(p, label, keys.clone())).into()
 }
@@ -342,13 +343,14 @@ impl Notes {
                     .pl(px(16.))
                     .py(px(9.))
                     .text_color(p.muted)
-                    .child("Preview"),
+                    .child(crate::i18n::strings().view_preview),
             );
         } else {
             row = row.child(self.format_controls(p, compact, cx));
         }
         if self.markdown() {
-            for (mode, label) in MarkdownView::OPTIONS {
+            for (mode, _) in MarkdownView::OPTIONS {
+                let label = crate::i18n::markdown_view_label(mode);
                 let glyph = match mode {
                     MarkdownView::Live => "live",
                     MarkdownView::Source => "source",
@@ -497,22 +499,23 @@ impl Notes {
             .child(self.button("close", Cmd::Hide, false, p, cx))
     }
     fn editor(&mut self, body: bool, p: Palette, w: &Window, cx: &Context<Self>) -> Div {
+        let t = crate::i18n::strings();
         let active = if body { self.mode == Mode::Write } else { true };
         let b = if body { &self.body } else { &self.field };
         let placeholder = if body {
-            "Start writing…"
+            t.placeholder_start_writing
         } else {
             match self.mode {
-                Mode::Search => "Search notes",
-                Mode::Rename => "Filename",
-                Mode::Find => "Find text",
+                Mode::Search => t.placeholder_search_notes,
+                Mode::Rename => t.placeholder_filename,
+                Mode::Find => t.placeholder_find_text,
                 Mode::Palette => match self.menu {
-                    Menu::Blocks => "Insert a block…",
-                    Menu::Headings => "Heading level…",
-                    Menu::Table => "Table options…",
-                    Menu::All => "Type a command…",
+                    Menu::Blocks => t.placeholder_insert_block,
+                    Menu::Headings => t.placeholder_heading_level,
+                    Menu::Table => t.placeholder_table_options,
+                    Menu::All => t.placeholder_type_command,
                 },
-                _ => "Type a command…",
+                _ => t.placeholder_type_command,
             }
         };
         let mut text = if b.text.is_empty() {
@@ -643,7 +646,7 @@ impl Notes {
             field = field.child(div().flex_1().min_w_0().child(self.editor(false, p, w, cx)))
         } else {
             field = field
-                .child("Search notes")
+                .child(crate::i18n::strings().placeholder_search_notes)
                 .on_click(cx.listener(|s, _, _, cx| s.run(Cmd::Search, cx)))
         }
         let count = if searching {
@@ -652,14 +655,15 @@ impl Notes {
             self.notes.len()
         };
         let entity = cx.entity();
+        let t = crate::i18n::strings();
         let rows = if count == 0 {
             div()
                 .p(px(12.))
                 .text_color(p.muted)
                 .child(if searching {
-                    "No matches"
+                    t.no_matches
                 } else {
-                    "No saved notes"
+                    t.no_saved_notes
                 })
                 .into_any_element()
         } else {
@@ -711,12 +715,13 @@ impl Notes {
                                         .when(pending, |d| {
                                             d.child(pending_dot(p).id(("draft", i)).tooltip(hint(
                                                 p,
-                                                "Unsaved changes",
+                                                crate::i18n::strings().hint_unsaved_changes,
                                                 "",
                                             )))
                                         }),
                                 )
                                 .when(previews, |d| {
+                                    let t = crate::i18n::strings();
                                     d.child(
                                         div()
                                             .mt(px(3.))
@@ -724,14 +729,14 @@ impl Notes {
                                             .truncate()
                                             .text_color(p.muted)
                                             .child(if note.scratch {
-                                                "New file".to_string()
+                                                t.new_file.to_string()
                                             } else if note.external {
                                                 note.path
                                                     .parent()
                                                     .map(|p| p.display().to_string())
                                                     .unwrap_or_default()
                                             } else if note.preview.is_empty() {
-                                                "Empty note".to_string()
+                                                t.empty_note.to_string()
                                             } else {
                                                 note.preview.clone()
                                             }),
@@ -857,11 +862,12 @@ impl Notes {
                     div()
                         .p(px(12.))
                         .text_color(p.muted)
-                        .child("No matching commands"),
+                        .child(crate::i18n::strings().no_matching_commands),
                 )
             }
             for (i, &which) in self.results.iter().enumerate() {
-                let (cmd, label, _) = COMMANDS[which];
+                let (cmd, _, _) = COMMANDS[which];
+                let label = cmd.label();
                 let key = cmd.key(&self.settings).to_owned();
                 list = list.child(
                     div()
@@ -899,6 +905,7 @@ impl Notes {
             }
             card = card.child(list)
         } else {
+            let t = crate::i18n::strings();
             let delete = self.mode == Mode::Delete;
             let convert = matches!(self.mode, Mode::Convert(_));
             let discard = self.mode == Mode::Discard;
@@ -908,39 +915,27 @@ impl Notes {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(16. * self.look.scale))
                     .child(if convert {
-                        "Convert to Markdown?"
+                        t.dialog_convert_title
                     } else if discard {
-                        "Discard this draft?"
+                        t.dialog_discard_title
                     } else if find {
-                        "Find in document"
+                        t.dialog_find_title
                     } else if delete {
-                        "Move note to trash?"
+                        t.dialog_delete_title
                     } else {
-                        "Name your note"
+                        t.dialog_rename_title
                     }),
             );
             if convert {
                 let message = match self.current() {
-                    Some(n) if n.suggested.is_some() => {
-                        "Switch this draft to Markdown and apply the formatting.".to_string()
-                    }
-                    Some(n) if n.external => format!(
-                        "Create {}.md with your edits and formatting. The original file stays unchanged.",
-                        n.stem()
-                    ),
-                    Some(n) => format!(
-                        "Rename this note to {}.md and apply the formatting.",
-                        n.stem()
-                    ),
-                    None => "Create a Markdown note and apply the formatting.".to_string(),
+                    Some(n) if n.suggested.is_some() => t.dialog_convert_draft.to_string(),
+                    Some(n) if n.external => crate::i18n::fmt_convert_external(n.stem()),
+                    Some(n) => crate::i18n::fmt_convert_rename(n.stem()),
+                    None => t.dialog_convert_new.to_string(),
                 };
                 card = card.child(div().text_color(p.muted).child(message))
             } else if discard {
-                card = card.child(
-                    div()
-                        .text_color(p.muted)
-                        .child("Your unsaved changes will be lost."),
-                )
+                card = card.child(div().text_color(p.muted).child(t.dialog_discard_body))
             } else if delete {
                 card = card
                     .child(
@@ -948,11 +943,7 @@ impl Notes {
                             .truncate()
                             .child(self.current().map_or_else(String::new, |n| n.title.clone())),
                     )
-                    .child(
-                        div()
-                            .text_color(p.muted)
-                            .child("You can recover the file from the .trash folder."),
-                    )
+                    .child(div().text_color(p.muted).child(t.dialog_delete_body))
             } else {
                 card = card.child(
                     div()
@@ -971,11 +962,11 @@ impl Notes {
                     .child(
                         div()
                             .id("cancel")
-                            .tooltip(hint(p, "Cancel", "Esc"))
+                            .tooltip(hint(p, t.btn_cancel, "Esc"))
                             .px(px(10.))
                             .py(px(7.))
                             .cursor_pointer()
-                            .child("Cancel")
+                            .child(t.btn_cancel)
                             .on_click(cx.listener(|s, _, _, cx| {
                                 s.cancel(cx);
                                 cx.notify()
@@ -984,7 +975,7 @@ impl Notes {
                     .child(
                         div()
                             .id("accept")
-                            .tooltip(hint(p, "Confirm", "Enter"))
+                            .tooltip(hint(p, t.btn_confirm, "Enter"))
                             .rounded(px(8.))
                             .bg(p.hover)
                             .px(px(14.))
@@ -996,15 +987,15 @@ impl Notes {
                                 p.accent
                             })
                             .child(if delete {
-                                "Delete"
+                                t.btn_delete
                             } else if convert {
-                                "Convert"
+                                t.btn_convert
                             } else if discard {
-                                "Discard"
+                                t.btn_discard
                             } else if find {
-                                "Find next"
+                                t.btn_find_next
                             } else {
-                                "Save"
+                                t.btn_save
                             })
                             .on_click(cx.listener(|s, _, _, cx| {
                                 s.accept(cx);
@@ -1143,20 +1134,21 @@ impl Render for Notes {
                     }),
                 )
         };
-        let label = if self.busy == Busy::Loading {
-            "Loading…"
+        let t = crate::i18n::strings();
+        let (label, saved) = if self.busy == Busy::Loading {
+            (t.status_loading, false)
         } else if !self.manual() && !self.show_pending() {
-            "Auto-save on"
+            (t.status_autosave_on, false)
         } else if self.busy == Busy::Saving {
-            "Saving…"
+            (t.status_saving, false)
         } else if self.dirty {
-            "Unsaved"
+            (t.status_unsaved, false)
         } else if self.current().is_some_and(|n| n.scratch) {
-            "New file"
+            (t.status_new_file, false)
         } else if self.active.is_none() {
-            "New note"
+            (t.status_new_note, false)
         } else {
-            "Saved"
+            (t.status_saved, true)
         };
         let mut footer = div()
             .flex()
@@ -1188,7 +1180,7 @@ impl Render for Notes {
                         .flex()
                         .items_center()
                         .gap(px(5.))
-                        .when(label == "Saved", |d| {
+                        .when(saved, |d| {
                             d.child(icon("check").size(px(14.)).text_color(p.muted))
                         })
                         .child(label)
@@ -1210,7 +1202,7 @@ impl Render for Notes {
                         .items_center()
                         .gap(px(7.))
                         .hover(move |d| d.text_color(p.text))
-                        .child("Commands")
+                        .child(t.status_commands)
                         .child(
                             div()
                                 .rounded(px(5.))

@@ -85,7 +85,7 @@ fn changes(old: &str, new: &str) -> Vec<Edit> {
 fn invalid() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
-        "Damaged draft. Recovery files have been preserved.",
+        crate::i18n::strings().err_damaged_draft,
     )
 }
 

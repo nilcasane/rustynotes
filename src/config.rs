@@ -83,6 +83,7 @@ pub struct Settings {
     pub hotkey_enabled: bool,
     pub shortcuts: std::collections::BTreeMap<String, String>,
     pub theme: Theme,
+    pub language: crate::i18n::Language,
     pub mica: bool,
     pub startup: bool,
     pub autosave: bool,
@@ -137,6 +138,7 @@ impl Default for Settings {
             hotkey_enabled: true,
             shortcuts: Default::default(),
             theme: Theme::Auto,
+            language: crate::i18n::Language::Auto,
             mica: true,
             startup: false,
             autosave: true,
@@ -179,7 +181,7 @@ pub fn home() -> Result<PathBuf, String> {
                 Some(default)
             }
         })
-        .ok_or("APPDATA is unavailable".into())
+        .ok_or_else(|| crate::i18n::strings().err_appdata_unavailable.into())
 }
 
 pub fn load(home: &Path) -> Result<(Settings, Session), String> {
@@ -221,7 +223,7 @@ fn normalize(home: &Path, mut settings: Settings) -> Result<Settings, String> {
         settings.hotkey = DEFAULT_HOTKEY.into();
     }
     if settings.notes_dir.as_os_str().is_empty() {
-        return Err("Specify a notes_dir in settings.toml".into());
+        return Err(crate::i18n::strings().err_specify_notes_dir.into());
     }
     settings.notes_dir =
         std::path::absolute(home.join(settings.notes_dir)).map_err(|e| e.to_string())?;
@@ -230,7 +232,7 @@ fn normalize(home: &Path, mut settings: Settings) -> Result<Settings, String> {
         .trim_start_matches('.')
         .to_ascii_lowercase();
     if !matches!(settings.default_extension.as_str(), "md" | "txt") {
-        return Err("default_extension must be md or txt".into());
+        return Err(crate::i18n::strings().err_default_extension.into());
     }
     Ok(settings)
 }
@@ -257,7 +259,7 @@ pub fn apply_preferences(home: &Path, old: &Settings, new: &Settings) -> Result<
         };
         if let Err(e) = update() {
             save_preferences(home, new, old)?;
-            return Err(format!("Could not change Windows startup: {e}"));
+            return Err(crate::i18n::fmt_windows_startup(e));
         }
     }
     Ok(())
@@ -269,10 +271,10 @@ pub fn save_preferences(home: &Path, old: &Settings, new: &Settings) -> Result<(
     let mut table = text.parse::<toml::Table>().map_err(|e| e.to_string())?;
     let disk: Settings = toml::from_str(&text).map_err(|e| e.to_string())?;
     if normalize(home, disk)? != *old {
-        return Err("Settings changed outside RustyNotes. Reopen the app before saving.".into());
+        return Err(crate::i18n::strings().err_settings_changed_outside.into());
     }
     if new.notes_dir != old.notes_dir && !new.notes_dir.is_dir() {
-        return Err("Choose an available notes folder.".into());
+        return Err(crate::i18n::strings().err_choose_notes_folder.into());
     }
     let previous = toml::Table::try_from(old).map_err(|e| e.to_string())?;
     for (key, value) in toml::Table::try_from(new).map_err(|e| e.to_string())? {
@@ -292,7 +294,9 @@ pub fn save_preferences(home: &Path, old: &Settings, new: &Settings) -> Result<(
     let updated = toml::to_string_pretty(&table).map_err(|e| e.to_string())?;
     crate::store::atomic_checked(&path, updated.as_bytes(), |tmp| {
         if fs::read(&path)? != text.as_bytes() {
-            return Err(std::io::Error::other("Settings changed while saving."));
+            return Err(std::io::Error::other(
+                crate::i18n::strings().err_settings_changed_saving,
+            ));
         }
         crate::store::move_file(tmp, &path, true)
     })
@@ -340,6 +344,7 @@ pub fn legacy_look() -> crate::look::Look {
         accent: t.get("accent_color").and_then(color),
         backdrop: str_of("backdrop").into(),
         font: Some(str_of("font").into()).filter(|s: &String| !s.is_empty()),
+        language: Some(str_of("language").into()).filter(|s: &String| !s.is_empty()),
         reduce_motion: str_of("animations") == "off",
         legacy: colors,
         scale,
@@ -368,6 +373,7 @@ pub enum Request {
 pub struct Launch {
     pub request: Request,
     pub theme: Option<Theme>,
+    pub lang: Option<String>,
     pub owner: Option<u32>,
     pub look_path: Option<PathBuf>,
 }
@@ -394,7 +400,7 @@ pub fn parse_at(args: Vec<String>, cwd: &Path) -> Result<Launch, String> {
     while let Some(arg) = args.next() {
         let required = |v: Option<String>| {
             v.filter(|s| !s.starts_with("--"))
-                .ok_or_else(|| format!("{arg} needs a value"))
+                .ok_or_else(|| crate::i18n::fmt_arg_needs_value(&arg))
         };
         let cmd = match arg.as_str() {
             "--theme" => {
@@ -403,19 +409,19 @@ pub fn parse_at(args: Vec<String>, cwd: &Path) -> Result<Launch, String> {
                     "light" => Theme::Light,
                     "dark" => Theme::Dark,
                     "system" => Theme::System,
-                    _ => return Err("Unknown theme".into()),
+                    _ => return Err(crate::i18n::strings().err_unknown_theme.into()),
                 });
                 continue;
             }
             "--lang" => {
-                required(args.next())?;
+                launch.lang = Some(required(args.next())?);
                 continue;
             }
             "--quit-with" => {
                 launch.owner = Some(
                     required(args.next())?
                         .parse()
-                        .map_err(|_| "Invalid process ID")?,
+                        .map_err(|_| crate::i18n::strings().err_invalid_pid)?,
                 );
                 continue;
             }
@@ -436,7 +442,7 @@ pub fn parse_at(args: Vec<String>, cwd: &Path) -> Result<Launch, String> {
             "--prepare-restart" => Request::Restart(
                 required(args.next())?
                     .parse()
-                    .map_err(|_| "Invalid process ID")?,
+                    .map_err(|_| crate::i18n::strings().err_invalid_pid)?,
             ),
             "--uninstall" => Request::Uninstall,
             "--resident" => Request::Resident,
@@ -457,7 +463,7 @@ pub fn parse_at(args: Vec<String>, cwd: &Path) -> Result<Launch, String> {
             }
         };
         if action.replace(cmd).is_some() {
-            return Err("Choose one command".into());
+            return Err(crate::i18n::strings().err_choose_one_command.into());
         }
     }
     launch.request = action.unwrap_or_default();
@@ -571,6 +577,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(l.theme, Some(Theme::Black));
+        assert_eq!(l.lang.as_deref(), Some("en-US"));
         assert_eq!(
             l.request,
             Request::Open("Daily log".into(), env::current_dir().unwrap())

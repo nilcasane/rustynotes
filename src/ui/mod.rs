@@ -94,6 +94,60 @@ impl Cmd {
             _ => unreachable!("not a formatting command"),
         }
     }
+
+    pub(super) fn label(self) -> &'static str {
+        let t = crate::i18n::strings();
+        match self {
+            Cmd::New => t.cmd_new,
+            Cmd::NewText => t.cmd_new_text,
+            Cmd::OpenFile => t.cmd_open_file,
+            Cmd::Save => t.cmd_save,
+            Cmd::SaveAs => t.cmd_save_as,
+            Cmd::Discard => t.cmd_discard,
+            Cmd::Find => t.cmd_find,
+            Cmd::Close => t.cmd_close,
+            Cmd::Search => t.cmd_search,
+            Cmd::Rename => t.cmd_rename,
+            Cmd::Duplicate => t.cmd_duplicate,
+            Cmd::Sidebar => t.cmd_sidebar,
+            Cmd::Pin => t.cmd_pin,
+            Cmd::Check => t.cmd_check,
+            Cmd::Heading(1) => t.cmd_heading_1,
+            Cmd::Heading(2) => t.cmd_heading_2,
+            Cmd::Heading(3) => t.cmd_heading_3,
+            Cmd::Heading(4) => t.cmd_heading_4,
+            Cmd::Heading(5) => t.cmd_heading_5,
+            Cmd::Heading(6) => t.cmd_heading_6,
+            Cmd::Heading(_) => t.cmd_paragraph,
+            Cmd::Bullet => t.cmd_bullet,
+            Cmd::Bold => t.cmd_bold,
+            Cmd::Italic => t.cmd_italic,
+            Cmd::Code => t.cmd_code,
+            Cmd::Link => t.cmd_link,
+            Cmd::Table => t.cmd_table,
+            Cmd::Grid(TableAction::InsertRow) => t.cmd_insert_row,
+            Cmd::Grid(TableAction::InsertColumn) => t.cmd_insert_column,
+            Cmd::Grid(TableAction::HideHeader) => t.cmd_hide_header,
+            Cmd::Grid(TableAction::ShowHeader) => t.cmd_show_header,
+            Cmd::Grid(TableAction::Promote) => t.cmd_promote_header,
+            Cmd::Grid(TableAction::Left) => t.cmd_align_left,
+            Cmd::Grid(TableAction::Center) => t.cmd_align_center,
+            Cmd::Grid(TableAction::Right) => t.cmd_align_right,
+            Cmd::Grid(TableAction::DeleteRow) => t.cmd_delete_row,
+            Cmd::Grid(TableAction::DeleteColumn) => t.cmd_delete_column,
+            Cmd::Grid(TableAction::DeleteTable) => t.cmd_delete_table,
+            Cmd::Preview => t.cmd_preview,
+            Cmd::Settings => t.cmd_settings,
+            Cmd::Folder => t.cmd_folder,
+            Cmd::Reload => t.cmd_reload,
+            Cmd::Delete => t.cmd_delete,
+            Cmd::Hide => t.cmd_hide,
+            Cmd::Quit => t.cmd_quit,
+            Cmd::Palette => t.cmd_palette,
+            Cmd::Headings => t.hint_headings,
+            Cmd::TableMenu => t.hint_table_options,
+        }
+    }
 }
 const COMMANDS: &[(Cmd, &str, &str)] = &[
     (Cmd::New, "New note", "Ctrl+N"),
@@ -197,6 +251,7 @@ enum Busy {
 pub struct Notes {
     look: crate::look::Look,
     look_watch: Option<Task<()>>,
+    cli_lang: Option<String>,
     glass: Option<appearance::GlassWindow>,
     native: Native,
     caption: String,
@@ -281,6 +336,7 @@ impl Notes {
             theme,
             look,
             look_watch: None,
+            cli_lang: launch.lang.clone(),
             glass: None,
             tx,
             busy: Busy::Loading,
@@ -425,6 +481,11 @@ impl Notes {
         if let Some(pid) = l.owner {
             windows::watch_owner(pid)
         }
+        if let Some(lang) = l.lang {
+            self.cli_lang = Some(lang);
+            self.sync_lang();
+            cx.defer(view::refresh_preferences);
+        }
         if let Some(path) = l.look_path {
             self.follow_look(path, w, cx);
         }
@@ -470,10 +531,16 @@ impl Notes {
         }
         cx.notify();
     }
+    pub(super) fn sync_lang(&self) {
+        crate::i18n::set_lang(crate::i18n::resolve(
+            self.settings.language,
+            self.look.language.as_deref(),
+            self.cli_lang.as_deref(),
+        ));
+    }
     fn send(&mut self, j: Job) {
         if self.tx.send(j).is_err() {
-            self.error =
-                Some("Storage worker stopped. Copy your unsaved text before closing.".into());
+            self.error = Some(crate::i18n::strings().err_storage_worker_stopped.into());
             self.busy = Busy::Ready;
         }
     }
@@ -647,9 +714,7 @@ impl Notes {
                         || (!self.external()
                             && self.notes.iter().any(|n| !n.external && n.draft.is_some()))
                     {
-                        self.error = Some(
-                            "Draft kept. Save it or choose Discard draft before reloading.".into(),
-                        );
+                        self.error = Some(crate::i18n::strings().err_draft_kept_reload.into());
                         continue;
                     }
                     if let Some(n) = self.current().filter(|n| n.external) {
@@ -728,8 +793,7 @@ impl Notes {
                 }
                 Action::Trash => {
                     if self.dirty && self.manual() {
-                        self.error =
-                            Some("Save or discard this draft before deleting the note.".into());
+                        self.error = Some(crate::i18n::strings().err_save_or_discard_delete.into());
                         continue;
                     }
                     let Some(n) = self.current() else { continue };
@@ -1040,8 +1104,18 @@ impl Notes {
                         ),
                     })
                     .filter(|(_, (cmd, _, _))| self.can_run(*cmd))
-                    .filter_map(|(i, (_, label, _))| {
-                        search::score(&label.to_lowercase(), &q).map(|s| (std::cmp::Reverse(s), i))
+                    .filter_map(|(i, (cmd, en_label, _))| {
+                        let localized = if self.menu == Menu::All {
+                            cmd.label()
+                        } else {
+                            view::popup_label(*cmd)
+                        };
+                        let best = search::score(&localized.to_lowercase(), &q)
+                            .into_iter()
+                            .chain(search::score(&cmd.label().to_lowercase(), &q))
+                            .chain(search::score(&en_label.to_lowercase(), &q))
+                            .max();
+                        best.map(|s| (std::cmp::Reverse(s), i))
                     })
                     .collect();
                 hits.sort_unstable();
@@ -1141,7 +1215,7 @@ impl Notes {
                     cx.defer(move |cx| view::pin_preferences(cx, pinned));
                     self.persist()
                 } else {
-                    self.error = Some("Could not change window level".into())
+                    self.error = Some(crate::i18n::strings().err_window_level.into())
                 }
             }
             Cmd::Settings => cx.defer(view::open_preferences),

@@ -2,6 +2,7 @@
 mod config;
 mod document;
 mod edit;
+mod i18n;
 mod look;
 mod markdown;
 mod restart;
@@ -23,14 +24,31 @@ fn main() {
     }
 }
 
+fn cli_lang_hint(args: &[String]) -> Option<String> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if let Some(value) = arg.strip_prefix("--lang=") {
+            return Some(value.to_owned());
+        }
+        if arg == "--lang" {
+            return iter.next().filter(|s| !s.starts_with("--")).cloned();
+        }
+    }
+    None
+}
+
 fn start() -> Result<(), String> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    let look_path = look::host_path().or_else(look::default_path);
+    let early_look = look_path.as_deref().and_then(look::Look::read);
+    let cli_hint = cli_lang_hint(&args);
+    i18n::set_lang(i18n::resolve(
+        i18n::Language::Auto,
+        early_look.as_ref().and_then(|l| l.language.as_deref()),
+        cli_hint.as_deref(),
+    ));
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        windows::message(concat!(
-            "RustyNotes ",
-            env!("CARGO_PKG_VERSION"),
-            "\n\nrustynotes.exe [file ...]\n--create [filename]\n--open <title or path>\n--search <text>\n--settings\n--toggle\n--resident\n--quit"
-        ));
+        windows::message(i18n::strings().help_body);
         return Ok(());
     }
     let mut launch = config::parse(args.clone())?;
@@ -52,7 +70,7 @@ fn start() -> Result<(), String> {
         return Ok(());
     };
     if matches!(launch.request, Request::Restart(_)) {
-        return Err("The requested RustyNotes profile is not running.".into());
+        return Err(i18n::strings().err_profile_not_running.into());
     }
     if launch.request == Request::Quit {
         return Ok(());
@@ -64,12 +82,13 @@ fn start() -> Result<(), String> {
     } else {
         clear_startup().map_err(|e| e.to_string())?;
     }
-    launch.look_path = look::host_path().or_else(look::default_path);
-    let look = launch
-        .look_path
-        .as_deref()
-        .and_then(look::Look::read)
-        .unwrap_or_else(config::legacy_look);
+    launch.look_path = look_path;
+    let look = early_look.unwrap_or_else(config::legacy_look);
+    i18n::set_lang(i18n::resolve(
+        settings.language,
+        look.language.as_deref(),
+        launch.lang.as_deref(),
+    ));
     windows::use_default_picker_session();
     let theme = if settings.theme == Theme::Auto {
         look.theme.or(launch.theme).unwrap_or(Theme::System)
@@ -148,7 +167,7 @@ fn start() -> Result<(), String> {
             cx.new(|cx| ui::Notes::new(init, w, cx))
         });
         if let Err(e) = result {
-            windows::message(&format!("Could not open RustyNotes: {e}"));
+            windows::message(&i18n::fmt_open_failed(e));
             cx.quit()
         }
     });

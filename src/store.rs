@@ -94,7 +94,7 @@ impl Note {
         let title = path
             .file_name()
             .and_then(|n| n.to_str())
-            .ok_or_else(|| io::Error::other("Invalid filename"))?
+            .ok_or_else(|| io::Error::other(crate::i18n::strings().err_invalid_filename))?
             .to_owned();
         let (format, text) = Format::decode(&raw)?;
         let original = (text.as_bytes() != raw).then(|| raw.into());
@@ -251,7 +251,7 @@ pub fn validate(title: &str) -> io::Result<()> {
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Choose a valid Windows filename (1–230 characters)",
+            crate::i18n::strings().err_valid_windows_filename,
         ));
     }
     Ok(())
@@ -261,7 +261,7 @@ fn library_name(title: &str) -> io::Result<()> {
     validate(title)?;
     if !document::library_file(Path::new(title)) {
         return Err(io::Error::other(
-            "This extension isn't indexed in the library. Use Save as for a standalone file.",
+            crate::i18n::strings().err_extension_not_indexed,
         ));
     }
     Ok(())
@@ -269,9 +269,7 @@ fn library_name(title: &str) -> io::Result<()> {
 
 fn markdown_error(e: io::Error) -> io::Error {
     if e.kind() == io::ErrorKind::AlreadyExists {
-        io::Error::other(
-            "A Markdown file with that name already exists. Choose a different name first.",
-        )
+        io::Error::other(crate::i18n::strings().err_markdown_exists)
     } else {
         e
     }
@@ -333,7 +331,9 @@ impl Store {
                 result => return result,
             }
         }
-        Err(io::Error::other("Too many duplicate names"))
+        Err(io::Error::other(
+            crate::i18n::strings().err_too_many_duplicates,
+        ))
     }
 
     fn external(&self, path: &Path) -> bool {
@@ -343,7 +343,9 @@ impl Store {
         let path = std::path::absolute(path)?;
         let metadata = fs::symlink_metadata(&path)?;
         if !metadata.is_file() {
-            return Err(io::Error::other("Select a regular text file."));
+            return Err(io::Error::other(
+                crate::i18n::strings().err_select_regular_text,
+            ));
         }
         let external = self.external(&path);
         // Avoid allocating an entire large binary dragged in from Explorer.
@@ -377,7 +379,7 @@ impl Store {
         notes.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
         Ok(Reply::Loaded(
             notes.into_iter().map(|(_, n)| n).collect(),
-            (skipped > 0).then(|| format!("Skipped {skipped} unreadable or unsupported files")),
+            (skipped > 0).then(|| crate::i18n::fmt_skipped_files(skipped)),
             None,
         ))
     }
@@ -388,7 +390,7 @@ impl Store {
             || fs::read(&n.path)? != n.bytes()
         {
             return Err(io::Error::other(
-                "File changed on disk. Save as a new file to keep your edits.",
+                crate::i18n::strings().err_file_changed_on_disk,
             ));
         }
         Ok(())
@@ -397,7 +399,7 @@ impl Store {
         let mut saved = Note::from_disk(n.path.clone(), format.encode(body)?, n.external)?;
         if &*saved.body != body {
             return Err(io::Error::other(
-                "Ambiguous encoding. Save as a UTF-8 copy instead.",
+                crate::i18n::strings().err_ambiguous_encoding,
             ));
         }
         // A single line or ASCII-only revision carries no evidence of the original format.
@@ -442,7 +444,9 @@ impl Store {
             }),
             Job::FinalizeName(mut n, name) => {
                 if n.external {
-                    return Err(io::Error::other("Use Save As for an external file."));
+                    return Err(io::Error::other(
+                        crate::i18n::strings().err_save_as_external,
+                    ));
                 }
                 self.check(&n)?;
                 let dest = self.unique_name(name, |dest| {
@@ -457,7 +461,9 @@ impl Store {
             }
             Job::Save(n, body) => {
                 if n.scratch {
-                    return Err(io::Error::other("Choose a filename with Save As."));
+                    return Err(io::Error::other(
+                        crate::i18n::strings().err_choose_filename_save_as,
+                    ));
                 }
                 self.save(&n, &body, n.format).map(Reply::Saved)
             }
@@ -467,7 +473,7 @@ impl Store {
                 let mut copy = Note::from_disk(path, format.encode(&body)?, true)?;
                 if copy.body != body {
                     return Err(io::Error::other(
-                        "The Markdown copy could not preserve the text.",
+                        crate::i18n::strings().err_markdown_copy_preserve,
                     ));
                 }
                 copy.format = format;
@@ -492,7 +498,9 @@ impl Store {
             }
             Job::Rename(mut n, name) => {
                 if n.external {
-                    return Err(io::Error::other("Use Save as for an external file."));
+                    return Err(io::Error::other(
+                        crate::i18n::strings().err_save_as_external,
+                    ));
                 }
                 library_name(&name)?;
                 self.check(&n)?;
@@ -511,7 +519,7 @@ impl Store {
             Job::Trash(n) => {
                 if n.external {
                     return Err(io::Error::other(
-                        "External files are never moved to note trash.",
+                        crate::i18n::strings().err_external_no_trash,
                     ));
                 }
                 self.check(&n)?;
@@ -546,7 +554,7 @@ pub fn worker(
                     let next = Store(path.clone());
                     let prepare = || -> Result<_, String> {
                         if !path.is_dir() {
-                            return Err("Choose an available notes folder.".into());
+                            return Err(crate::i18n::strings().err_choose_notes_folder.into());
                         }
                         let Reply::Loaded(notes, warning, _) =
                             next.load().map_err(|e| e.to_string())?
@@ -580,11 +588,11 @@ pub fn worker(
                         let _ = out.send_blocking(Reply::Stopped);
                         break;
                     }
-                    Err(e) => Reply::Failed(format!("Could not save your work for restart: {e}")),
+                    Err(e) => Reply::Failed(crate::i18n::fmt_save_for_restart(e)),
                 },
                 Job::Checkpoint(snapshot) => match recovery.save(&home, &snapshot) {
                     Ok(()) => continue,
-                    Err(e) => Reply::StateError(format!("Could not preserve drafts: {e}")),
+                    Err(e) => Reply::StateError(crate::i18n::fmt_preserve_drafts(e)),
                 },
                 j => store
                     .run(j)

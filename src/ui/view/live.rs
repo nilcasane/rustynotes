@@ -131,7 +131,7 @@ impl Builder<'_, '_> {
         };
         let placeholder = b.text.is_empty() && !address;
         if placeholder {
-            value = "Start writing…".into();
+            value = crate::i18n::strings().placeholder_start_writing.into();
         }
         if value.is_empty() {
             value.push(' ');
@@ -289,16 +289,20 @@ impl Builder<'_, '_> {
                         .cursor_pointer()
                         .hover(move |d| d.bg(p.hover))
                         .child(icon("grip").text_color(p.muted))
-                        .tooltip(hint(p, "Table options", ""))
+                        .tooltip(hint(p, crate::i18n::strings().hint_table_options, ""))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(self.cx.listener(|s, _, w, cx| {
                             s.menu_anchor = (w.mouse_position(), px(5.));
                             s.run(Cmd::TableMenu, cx)
                         }));
                     frame = frame.child(handle);
-                    for (column, label) in [(true, "Add column"), (false, "Add row")] {
+                    let t = crate::i18n::strings();
+                    for (column, id, label) in [
+                        (true, "add-column", t.hint_add_column),
+                        (false, "add-row", t.hint_add_row),
+                    ] {
                         let add = div()
-                            .id((label, start))
+                            .id((id, start))
                             .absolute()
                             .flex()
                             .items_center()
