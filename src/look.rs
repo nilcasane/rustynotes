@@ -192,10 +192,9 @@ mod tests {
     fn incomplete_snapshot_does_not_replace_the_last_look() {
         assert!(Look::parse("{}").is_none());
         assert!(Look::parse("{").is_none());
-        let look = Look::parse(
-            r#"{"theme":"light","glass":null,"language":null,"material":"mica_alt"}"#,
-        )
-        .unwrap();
+        let look =
+            Look::parse(r#"{"theme":"light","glass":null,"language":null,"material":"mica_alt"}"#)
+                .unwrap();
         assert_eq!(look.language, None);
         assert_eq!(
             look.background(Theme::Light, true),

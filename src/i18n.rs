@@ -66,12 +66,7 @@ fn resolve_index(code: &str) -> Option<usize> {
     })
 }
 
-fn resolve(
-    preferred: &str,
-    host: Option<&str>,
-    cli: Option<&str>,
-    system: Option<&str>,
-) -> usize {
+fn resolve(preferred: &str, host: Option<&str>, cli: Option<&str>, system: Option<&str>) -> usize {
     let pref = preferred.trim();
     if !pref.is_empty() && !pref.eq_ignore_ascii_case("auto") {
         return resolve_index(pref).unwrap_or(0);
@@ -162,7 +157,10 @@ mod tests {
                 if key.starts_with("_meta.") {
                     continue;
                 }
-                assert!(!value.trim().is_empty(), "{code}.json has empty key '{key}'");
+                assert!(
+                    !value.trim().is_empty(),
+                    "{code}.json has empty key '{key}'"
+                );
                 assert!(en.contains_key(key), "{code}.json has unknown key '{key}'");
                 assert_eq!(
                     placeholders(value),
