@@ -25,16 +25,18 @@ fn main() {
 }
 
 fn cli_lang_hint(args: &[String]) -> Option<String> {
+    let mut found = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if let Some(value) = arg.strip_prefix("--lang=") {
-            return Some(value.to_owned());
-        }
-        if arg == "--lang" {
-            return iter.next().filter(|s| !s.starts_with("--")).cloned();
+            found = Some(value.to_owned());
+        } else if arg == "--lang"
+            && let Some(value) = iter.next().filter(|s| !s.starts_with("--"))
+        {
+            found = Some(value.clone());
         }
     }
-    None
+    found
 }
 
 fn start() -> Result<(), String> {

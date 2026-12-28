@@ -109,6 +109,7 @@ hide_default_extension = true
 hide_all_extensions = false
 hotkey = "Win+Shift+N"
 theme = "auto"
+language = "auto"
 mica = true
 startup = false
 autosave = true
@@ -117,6 +118,7 @@ autosave = true
 - A relative notes path resolves against the RustyNotes profile. An absolute path such as `'D:\Writing'` selects another directory. Changing this setting does not move your files.
 - The global shortcut accepts Ctrl, Alt, Shift and Win plus a letter, digit, Space or F1–F24. Set `hotkey_enabled = false` to disable it. An unavailable shortcut produces a warning.
 - Choose `auto`, `system`, `light`, `dark` or `black`. Auto follows the RustyFiles theme, palette, accent, interface font and text size while you write. Supported materials include Mica, Mica Alt, Acrylic, Solid and HyperGlass. Black is always opaque. Set `mica = false` to disable transparency and HyperGlass.
+- Set `language` to `auto`, `en` or `ko` (also configurable in **Preferences → General → Language**). Auto follows RustyFiles `look.json`, then `--lang`, then the Windows UI language, falling back to English.
 - Startup is opt-in. When enabled the program registers its current executable with `--resident` in the current user's Run key. Turning it off removes the entry for this installation immediately.
 - Set `RUSTYNOTES_HOME` to isolate the entire profile for development. This also suppresses startup registration.
 
@@ -143,7 +145,7 @@ If the on-disk bytes have changed, the app blocks the save. Use **Ctrl+Shift+S**
 
 `--create` without a title chooses Untitled. Name collisions receive numeric suffixes. With a bare name, `--open` checks the library by filename and then stem before trying the caller's directory. Use a positional path to open a specific file directly. Search opens the filtered list. A second invocation forwards a request to the existing instance for that profile. Its exit status reports delivery, and file errors appear in the window. No HyperSearch protocol is assumed. The typed requests in `src/config.rs` and pure search functions in `src/search.rs` provide the extension points.
 
-RustyFiles launch flags `--theme` and `--lang` are accepted. The UI falls back to English. `--quit-with PID` follows the lifetime of a host process. RustyNotes does not edit the host's settings, add-on manifest or file associations.
+RustyFiles launch flags `--theme` and `--lang` are accepted. The UI supports English and Korean (`ko`) and falls back to English for other languages. `--quit-with PID` follows the lifetime of a host process. RustyNotes does not edit the host's settings, add-on manifest or file associations.
 
 RustyNotes reads [the RustyFiles appearance file](https://github.com/gelenmedya/rustyfiles/blob/main/docs/addons.md) from `RUSTYFILES_LOOK` or the add-ons folder's `look.json`. It watches the folder for replacements and keeps the last valid palette if a file is incomplete. Older installations can still supply theme preferences from `settings.toml` at startup. Without a host preference, the launch theme or Windows appearance applies.
 
