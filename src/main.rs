@@ -2,6 +2,7 @@
 mod config;
 mod document;
 mod edit;
+mod i18n;
 mod look;
 mod markdown;
 mod restart;
@@ -25,11 +26,15 @@ fn main() {
 
 fn start() -> Result<(), String> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    let language = args
+        .windows(2)
+        .find(|pair| pair[0] == "--lang")
+        .map(|pair| pair[1].as_str());
+    i18n::apply("auto", None, language);
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        windows::message(concat!(
-            "RustyNotes ",
-            env!("CARGO_PKG_VERSION"),
-            "\n\nrustynotes.exe [file ...]\n--create [filename]\n--open <title or path>\n--search <text>\n--settings\n--toggle\n--resident\n--quit"
+        windows::message(&i18n::fmt(
+            i18n::Key::CliHelp,
+            &[("version", env!("CARGO_PKG_VERSION"))],
         ));
         return Ok(());
     }
@@ -52,7 +57,7 @@ fn start() -> Result<(), String> {
         return Ok(());
     };
     if matches!(launch.request, Request::Restart(_)) {
-        return Err("The requested RustyNotes profile is not running.".into());
+        return Err(i18n::t(i18n::Key::CliNotRunning).to_owned());
     }
     if launch.request == Request::Quit {
         return Ok(());
@@ -70,6 +75,11 @@ fn start() -> Result<(), String> {
         .as_deref()
         .and_then(look::Look::read)
         .unwrap_or_else(config::legacy_look);
+    i18n::apply(
+        &settings.language,
+        look.language.as_deref(),
+        launch.lang.as_deref(),
+    );
     windows::use_default_picker_session();
     let theme = if settings.theme == Theme::Auto {
         look.theme.or(launch.theme).unwrap_or(Theme::System)
@@ -148,7 +158,10 @@ fn start() -> Result<(), String> {
             cx.new(|cx| ui::Notes::new(init, w, cx))
         });
         if let Err(e) = result {
-            windows::message(&format!("Could not open RustyNotes: {e}"));
+            windows::message(&i18n::fmt(
+                i18n::Key::CliOpenFailed,
+                &[("error", &e.to_string())],
+            ));
             cx.quit()
         }
     });

@@ -434,7 +434,7 @@ impl Notes {
             })
             && !Document::parse(&text).table_ranges.is_empty()
         {
-            self.error = Some("Move outside the table to paste another table.".into());
+            self.error = Some(i18n::t(Key::ErrPasteTableOutside).to_owned());
             cx.notify();
             return;
         }

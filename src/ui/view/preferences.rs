@@ -30,6 +30,7 @@ enum Change {
     Markdown(MarkdownView),
     HideDefaultExtension,
     HideAllExtensions,
+    Language(&'static str),
     Theme(Theme),
     Transparency,
     Extension(&'static str),
@@ -72,8 +73,8 @@ pub(in crate::ui) fn capture_global(cx: &mut App) -> bool {
             let Some(target) = s.preferences.recording.take() else {
                 return false;
             };
-            s.preferences.error =
-                (target != Target::Global).then(|| "Already used by the Launcher shortcut.".into());
+            s.preferences.error = (target != Target::Global)
+                .then(|| i18n::t(Key::ErrShortcutLauncherConflict).to_owned());
             cx.notify();
             true
         })
@@ -87,6 +88,17 @@ struct Preferences {
     home: PathBuf,
     focus: FocusHandle,
     section: usize,
+    caption: String,
+}
+
+pub(in crate::ui) fn refresh_preferences(cx: &mut App) {
+    if let Some(window) = cx
+        .windows()
+        .iter()
+        .find_map(|w| w.downcast::<Preferences>())
+    {
+        let _ = window.update(cx, |_, _, cx| cx.notify());
+    }
 }
 
 pub(in crate::ui) fn pin_preferences(cx: &mut App, pinned: bool) {
@@ -123,10 +135,11 @@ pub(in crate::ui) fn open_preferences(cx: &mut App) {
         .ok()
         .flatten();
     let bounds = Bounds::centered(display, size(px(740.), px(510.)), cx);
+    let title = i18n::t(Key::PrefsWindowTitle);
     let options = WindowOptions {
         kind: WindowKind::Normal,
         titlebar: Some(TitlebarOptions {
-            title: Some("RustyNotes Preferences".into()),
+            title: Some(title.into()),
             appears_transparent: true,
             ..Default::default()
         }),
@@ -159,6 +172,7 @@ pub(in crate::ui) fn open_preferences(cx: &mut App) {
                 settings,
                 focus,
                 section: 0,
+                caption: title.to_owned(),
             }
         })
     }) {
@@ -184,11 +198,11 @@ impl Preferences {
                 return;
             }
             let Some(spec) = shortcuts::chord(key, m) else {
-                prefs.error = Some("Use Ctrl, Alt or Win with a key, or a function key.".into());
+                prefs.error = Some(i18n::t(Key::ErrShortcutModifierLocal).to_owned());
                 return;
             };
             if target == Target::Global && windows::hotkey(&spec).is_none() {
-                prefs.error = Some("Use a modifier with a letter, digit, Space or F1–F24.".into());
+                prefs.error = Some(i18n::t(Key::ErrShortcutModifierGlobal).to_owned());
                 return;
             }
             match shortcuts::assign(&mut prefs.draft, target.command(), Some(spec)) {
@@ -240,6 +254,7 @@ impl Preferences {
             Change::HideAllExtensions => {
                 prefs.draft.hide_all_extensions = !prefs.draft.hide_all_extensions
             }
+            Change::Language(code) => prefs.draft.language = code.to_owned(),
             Change::Theme(t) => prefs.draft.theme = t,
             Change::Transparency => prefs.draft.mica = !prefs.draft.mica,
             Change::Extension(ext) => prefs.draft.default_extension = ext.into(),
@@ -265,7 +280,7 @@ impl Preferences {
                     files: false,
                     directories: true,
                     multiple: false,
-                    prompt: Some("Choose folder".into()),
+                    prompt: Some(i18n::t(Key::PrefsChooseFolder).into()),
                 });
                 cx.spawn(async move |this, cx| {
                     let result = dialog.await;
@@ -281,7 +296,7 @@ impl Preferences {
                             Ok(Ok(None)) => {}
                             _ => {
                                 s.preferences.error =
-                                    Some("Could not open the folder picker.".into())
+                                    Some(i18n::t(Key::ErrFolderPickerFailed).to_owned())
                             }
                         }
                         cx.notify();
@@ -309,7 +324,7 @@ impl Preferences {
                 .update(cx, |editor, _, _| {
                     editor.native.reserve_hotkey(draft.global_key())
                 })
-                .unwrap_or_else(|_| Err("Editor unavailable.".into()));
+                .unwrap_or_else(|_| Err(i18n::t(Key::ErrEditorUnavailable).to_owned()));
             if let Err(e) = reserved {
                 self.preferences.error = Some(e);
                 self.preferences.draft = old;
@@ -326,9 +341,10 @@ impl Preferences {
         });
         cx.spawn(async move |this, cx| {
             let result = if let Some(result) = folder_result {
-                result.recv().await.unwrap_or_else(|_| {
-                    Err("Could not switch folders. Check the current note.".into())
-                })
+                result
+                    .recv()
+                    .await
+                    .unwrap_or_else(|_| Err(i18n::t(Key::ErrSwitchFoldersFailed).to_owned()))
             } else {
                 let new = draft.clone();
                 cx.background_executor()
@@ -359,7 +375,11 @@ impl Preferences {
                         if !draft.editor_options().slash_commands && editor.menu == Menu::Blocks {
                             editor.mode(Mode::Write, "");
                         }
+                        let lang_changed = editor.settings.language != draft.language;
                         editor.settings = draft.clone();
+                        if lang_changed {
+                            editor.refresh_language(cx);
+                        }
                         if appearance {
                             editor.apply_material(window, cx);
                         }
@@ -389,6 +409,11 @@ impl Render for Preferences {
             w.request_animation_frame();
             return div().id("preferences-window");
         };
+        let title = i18n::t(Key::PrefsWindowTitle);
+        if self.caption != title {
+            w.set_window_title(title);
+            self.caption = title.to_owned();
+        }
         let p = Palette::new(editor, w);
         let font = editor
             .look
@@ -469,28 +494,28 @@ impl Render for Preferences {
         };
         let mut themes = div().flex().gap(px(5.)).pt(px(6.)).pb(px(4.));
         for (theme, name, bg, rail) in [
-            (Theme::Auto, "Auto", p.bg, p.accent),
+            (Theme::Auto, i18n::t(Key::PrefsThemeAuto), p.bg, p.accent),
             (
                 Theme::System,
-                "System",
+                i18n::t(Key::PrefsThemeSystem),
                 rgb(0xdde5ee).into(),
                 rgb(0x394252).into(),
             ),
             (
                 Theme::Light,
-                "Light",
+                i18n::t(Key::PrefsThemeLight),
                 rgb(0xfaf9f5).into(),
                 rgb(0xdad7ce).into(),
             ),
             (
                 Theme::Dark,
-                "Dark",
+                i18n::t(Key::PrefsThemeDark),
                 rgb(0x36373e).into(),
                 rgb(0x24252a).into(),
             ),
             (
                 Theme::Black,
-                "Black",
+                i18n::t(Key::PrefsThemeBlack),
                 rgb(0x060607).into(),
                 rgb(0x171719).into(),
             ),
@@ -528,7 +553,7 @@ impl Render for Preferences {
                 );
             themes = themes.child(
                 div()
-                    .id(name)
+                    .id(("theme", theme as usize))
                     .flex_1()
                     .min_w_0()
                     .flex()
@@ -554,9 +579,9 @@ impl Render for Preferences {
         let binding = |i: usize, label: &'static str, target: Target, key: &str| {
             let listening = prefs.recording == Some(target);
             let text = if listening {
-                "Press keys…".into()
+                i18n::t(Key::PrefsPressKeys).to_owned()
             } else if key.is_empty() {
-                "Set shortcut".into()
+                i18n::t(Key::PrefsSetShortcut).to_owned()
             } else {
                 key.replace('+', " + ")
             };
@@ -589,7 +614,7 @@ impl Render for Preferences {
                         .rounded(px(6.))
                         .bg(p.hover)
                         .hover(move |d| d.bg(p.selected))
-                        .tooltip(hint(p, "Restore default", ""))
+                        .tooltip(hint(p, i18n::t(Key::PrefsRestoreDefault), ""))
                         .child(icon("reset").size(px(16.)).text_color(p.text))
                         .on_click(cx.listener(move |s, _, w, cx| {
                             s.change_preference(Change::Reset(target), w, cx)
@@ -599,7 +624,7 @@ impl Render for Preferences {
         let shortcut = div()
             .flex()
             .flex_col()
-            .child(row("Launcher shortcut").child(toggle(
+            .child(row(i18n::t(Key::PrefsLauncherShortcut)).child(toggle(
                 "global-enabled",
                 Change::Enabled(!draft.hotkey_enabled),
                 draft.hotkey_enabled,
@@ -607,7 +632,7 @@ impl Render for Preferences {
             .child(div().h(px(1.)).bg(line))
             .child(binding(
                 0,
-                "Show or hide RustyNotes",
+                i18n::t(Key::PrefsShowOrHide),
                 Target::Global,
                 &draft.hotkey,
             ));
@@ -623,7 +648,7 @@ impl Render for Preferences {
                     .flex()
                     .flex_col()
                     .gap(px(3.))
-                    .child("Notes folder")
+                    .child(i18n::t(Key::PrefsNotesFolder))
                     .child(
                         div()
                             .truncate()
@@ -640,14 +665,46 @@ impl Render for Preferences {
                             .flex_shrink_0()
                             .text_color(p.text),
                     )
-                    .child("Choose"),
+                    .child(i18n::t(Key::PrefsChoose)),
             );
 
         let divider = || div().h(px(1.)).bg(line);
         let mut general = card();
+        let language = div()
+            .flex()
+            .items_center()
+            .gap(px(9.))
+            .min_h(px(48.))
+            .py(px(6.))
+            .child(div().flex_shrink_0().child(i18n::t(Key::PrefsLanguage)))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .justify_end()
+                    .flex_wrap()
+                    .gap(px(5.))
+                    .child(
+                        button(
+                            "lang-auto",
+                            Change::Language("auto"),
+                            draft.language.eq_ignore_ascii_case("auto"),
+                        )
+                        .child(i18n::t(Key::PrefsAuto)),
+                    )
+                    .children(i18n::locales().iter().map(|locale| {
+                        button(
+                            locale.code,
+                            Change::Language(locale.code),
+                            draft.language.eq_ignore_ascii_case(locale.code),
+                        )
+                        .child(locale.name)
+                    })),
+            );
+        general = general.child(language).child(divider());
         if std::env::var_os("RUSTYNOTES_HOME").is_none() {
             general = general
-                .child(row("Start with Windows").child(toggle(
+                .child(row(i18n::t(Key::PrefsStartWithWindows)).child(toggle(
                     "startup",
                     Change::Startup,
                     draft.startup,
@@ -667,24 +724,27 @@ impl Render for Preferences {
                         .flex()
                         .flex_col()
                         .gap(px(4.))
-                        .child("Auto-save in Note folder")
+                        .child(i18n::t(Key::PrefsAutosave))
                         .child(div().text_size(px(12.)).text_color(p.muted).child(
                             if draft.autosave {
-                                "Files outside this folder must be saved manually.".to_owned()
+                                i18n::t(Key::PrefsAutosaveOnDesc).to_owned()
                             } else {
-                                format!("Keep drafts until you save with {}.", Cmd::Save.key(draft))
+                                i18n::fmt(
+                                    Key::PrefsAutosaveOffDesc,
+                                    &[("key", Cmd::Save.key(draft))],
+                                )
                             },
                         )),
                 )
                 .child(toggle("autosave", Change::AutoSave, draft.autosave));
-        let format = row("Default format")
+        let format = row(i18n::t(Key::PrefsDefaultFormat))
             .child(
                 button(
                     "txt",
                     Change::Extension("txt"),
                     draft.default_extension == "txt",
                 )
-                .child("Plain text"),
+                .child(i18n::t(Key::PrefsFormatPlain)),
             )
             .child(
                 button(
@@ -692,13 +752,13 @@ impl Render for Preferences {
                     Change::Extension("md"),
                     draft.default_extension == "md",
                 )
-                .child("Markdown"),
+                .child(i18n::t(Key::PrefsFormatMarkdown)),
             );
         let pages = [
-            ("General", "preferences"),
-            ("Appearance", "theme"),
-            ("Shortcuts", "keyboard"),
-            ("Editor", "live"),
+            (i18n::t(Key::PrefsNavGeneral), "preferences"),
+            (i18n::t(Key::PrefsNavAppearance), "theme"),
+            (i18n::t(Key::PrefsNavShortcuts), "keyboard"),
+            (i18n::t(Key::PrefsNavEditor), "live"),
         ];
         let mut nav = div().flex().flex_col().gap(px(4.)).px(px(10.)).pt(px(16.));
         for (i, (label, glyph)) in pages.iter().copied().enumerate() {
@@ -743,22 +803,22 @@ impl Render for Preferences {
                 .pt(px(16.))
                 .child(
                     general.child(shortcut).child(divider()).child(
-                        row("Default text editor").child(
+                        row(i18n::t(Key::PrefsDefaultTextEditor)).child(
                             button("default-apps", Change::DefaultApps, false)
-                                .child("Choose in Windows…"),
+                                .child(i18n::t(Key::PrefsChooseInWindows)),
                         ),
                     ),
                 )
-                .child(group("Notes"))
+                .child(group(i18n::t(Key::PrefsGroupNotes)))
                 .child(
                     card()
-                        .child(row("Show all file extensions").child(toggle(
+                        .child(row(i18n::t(Key::PrefsShowAllExt)).child(toggle(
                             "show-all-extensions",
                             Change::HideAllExtensions,
                             !draft.hide_all_extensions,
                         )))
                         .child(divider())
-                        .child(row("Show default format extension").child(toggle(
+                        .child(row(i18n::t(Key::PrefsShowDefaultExt)).child(toggle(
                             "show-default-extension",
                             Change::HideDefaultExtension,
                             !draft.hide_default_extension,
@@ -770,59 +830,67 @@ impl Render for Preferences {
                         .child(divider())
                         .child(folder),
                 ),
-            1 => {
-                content
-                    .child(group("Color theme"))
-                    .child(
-                        card().child(themes).child(
-                            div()
-                                .py(px(9.))
-                                .text_size(px(12.))
-                                .text_color(p.muted)
-                                .child(match draft.theme {
-                                    Theme::Auto => "Follow the RustyFiles theme and accent color.",
-                                    Theme::System => "Match the light or dark mode of Windows.",
-                                    Theme::Black => "Use a solid black background.",
-                                    _ => "Keep this theme when Windows changes appearance.",
-                                }),
+            1 => content
+                .child(group(i18n::t(Key::PrefsGroupColorTheme)))
+                .child(
+                    card().child(themes).child(
+                        div()
+                            .py(px(9.))
+                            .text_size(px(12.))
+                            .text_color(p.muted)
+                            .child(i18n::t(match draft.theme {
+                                Theme::Auto => Key::PrefsThemeAutoDesc,
+                                Theme::System => Key::PrefsThemeSystemDesc,
+                                Theme::Black => Key::PrefsThemeBlackDesc,
+                                _ => Key::PrefsThemeFixedDesc,
+                            })),
+                    ),
+                )
+                .child(group(i18n::t(Key::PrefsGroupMarkdown)))
+                .when(draft.simple_editor, |d| {
+                    d.child(
+                        card().child(
+                            row(i18n::t(Key::PrefsDefaultView)).child(
+                                div()
+                                    .text_color(p.muted)
+                                    .child(i18n::t(Key::PrefsSourceSimpleMode)),
+                            ),
                         ),
                     )
-                    .child(group("Markdown"))
-                    .when(draft.simple_editor, |d| {
-                        d.child(
-                            card()
-                                .child(row("Default view").child(
-                                    div().text_color(p.muted).child("Source · Simple mode"),
-                                )),
-                        )
-                    })
-                    .when(!draft.simple_editor, |d| {
-                        d.child(card().child(row("Default view").children(
-                            MarkdownView::OPTIONS.map(|(view, label)| {
-                                button(label, Change::Markdown(view), draft.markdown_view == view)
-                                    .child(label)
-                            }),
-                        )))
-                    })
-                    .child(group("Window"))
-                    .child(card().child(row("Transparency").child(toggle(
+                })
+                .when(!draft.simple_editor, |d| {
+                    d.child(card().child(row(i18n::t(Key::PrefsDefaultView)).children(
+                        MarkdownView::ALL.map(|view| {
+                            let id = match view {
+                                MarkdownView::Live => "md-live",
+                                MarkdownView::Source => "md-source",
+                                MarkdownView::Preview => "md-preview",
+                            };
+                            button(id, Change::Markdown(view), draft.markdown_view == view)
+                                .child(view.label())
+                        }),
+                    )))
+                })
+                .child(group(i18n::t(Key::PrefsGroupWindow)))
+                .child(
+                    card().child(row(i18n::t(Key::PrefsTransparency)).child(toggle(
                         "mica",
                         Change::Transparency,
                         draft.mica,
-                    ))))
-                    .child(
-                        div()
-                            .mt(px(9.))
-                            .text_size(px(12.))
-                            .text_color(p.muted)
-                            .child("Backdrop effects depend on the theme and Windows settings."),
-                    )
-            }
+                    ))),
+                )
+                .child(
+                    div()
+                        .mt(px(9.))
+                        .text_size(px(12.))
+                        .text_color(p.muted)
+                        .child(i18n::t(Key::PrefsTransparencyDesc)),
+                ),
             3 => content
                 .pt(px(16.))
                 .child(
                     card()
-                        .child(row("Simple mode").child(toggle(
+                        .child(row(i18n::t(Key::PrefsSimpleMode)).child(toggle(
                             "simple-editor",
                             Change::SimpleEditor,
                             draft.simple_editor,
@@ -832,26 +900,26 @@ impl Render for Preferences {
                                 .pb(px(10.))
                                 .text_size(px(12.))
                                 .text_color(p.muted)
-                                .child("Edit Markdown as plain text and hide extra controls."),
+                                .child(i18n::t(Key::PrefsSimpleModeDesc)),
                         ),
                 )
                 .when(!draft.simple_editor, |d| {
                     d.child(
                         card()
                             .mt(px(14.))
-                            .child(row("Open block menu with /").child(toggle(
+                            .child(row(i18n::t(Key::PrefsSlashCommands)).child(toggle(
                                 "slash-commands",
                                 Change::SlashCommands,
                                 draft.editor.slash_commands,
                             )))
                             .child(divider())
-                            .child(row("Formatting toolbar").child(toggle(
+                            .child(row(i18n::t(Key::PrefsFormattingToolbar)).child(toggle(
                                 "format-toolbar",
                                 Change::Toolbar,
                                 draft.editor.toolbar,
                             )))
                             .child(divider())
-                            .child(row("Status bar").child(toggle(
+                            .child(row(i18n::t(Key::PrefsStatusBar)).child(toggle(
                                 "status-bar",
                                 Change::StatusBar,
                                 draft.editor.status_bar,
@@ -860,16 +928,21 @@ impl Render for Preferences {
                 }),
             _ => {
                 let mut keys = card();
-                for (i, (cmd, label, _)) in shortcuts::commands().enumerate() {
+                for (i, (cmd, _, label, _)) in shortcuts::commands().enumerate() {
                     if i > 0 {
                         keys = keys.child(divider());
                     }
-                    keys = keys.child(binding(i + 1, label, Target::Local(cmd), cmd.key(draft)));
+                    keys = keys.child(binding(
+                        i + 1,
+                        i18n::t(label),
+                        Target::Local(cmd),
+                        cmd.key(draft),
+                    ));
                 }
                 content
-                    .child(group("Launcher"))
+                    .child(group(i18n::t(Key::PrefsGroupLauncher)))
                     .child(card().child(shortcut))
-                    .child(group("In RustyNotes"))
+                    .child(group(i18n::t(Key::PrefsGroupInApp)))
                     .child(keys)
             }
         };
@@ -915,7 +988,7 @@ impl Render for Preferences {
                             .border_color(line)
                             .window_control_area(WindowControlArea::Drag)
                             .text_color(p.muted)
-                            .child("Preferences"),
+                            .child(i18n::t(Key::PrefsHeader)),
                     )
                     .child(
                         div()

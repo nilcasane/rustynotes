@@ -8,7 +8,9 @@ use crate::{
     markdown::{self, Kind},
 };
 pub(super) use live::LiveLayout;
-pub(super) use preferences::{capture_global, open_preferences, pin_preferences};
+pub(super) use preferences::{
+    capture_global, open_preferences, pin_preferences, refresh_preferences,
+};
 pub(super) use preview::ReadingView;
 use std::ops::Range;
 
@@ -269,18 +271,15 @@ fn action_hint(
     cmd: Cmd,
     active: bool,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + use<> {
-    let label = shortcuts::commands()
-        .find(|&(c, _, _)| c == cmd)
-        .map_or("RustyNotes", |(_, label, _)| label);
     let keys = SharedString::from(cmd.key(settings).to_owned());
     let label = match cmd {
-        Cmd::Headings => "Headings",
-        Cmd::TableMenu => "Table options",
-        Cmd::Pin if active => "Unpin window",
-        Cmd::Pin => "Keep on top",
-        Cmd::Sidebar if active => "Hide sidebar",
-        Cmd::Sidebar => "Show sidebar",
-        _ => label,
+        Cmd::Headings => i18n::t(Key::HintHeadings),
+        Cmd::TableMenu => i18n::t(Key::HintTableOptions),
+        Cmd::Pin if active => i18n::t(Key::HintUnpinWindow),
+        Cmd::Pin => i18n::t(Key::HintKeepOnTop),
+        Cmd::Sidebar if active => i18n::t(Key::HintHideSidebar),
+        Cmd::Sidebar => i18n::t(Key::HintShowSidebar),
+        _ => cmd.label(),
     };
     move |_, cx| cx.new(|_| Hint(p, label, keys.clone())).into()
 }
@@ -342,13 +341,14 @@ impl Notes {
                     .pl(px(16.))
                     .py(px(9.))
                     .text_color(p.muted)
-                    .child("Preview"),
+                    .child(i18n::t(Key::ViewPreview)),
             );
         } else {
             row = row.child(self.format_controls(p, compact, cx));
         }
         if self.markdown() {
-            for (mode, label) in MarkdownView::OPTIONS {
+            for mode in MarkdownView::ALL {
+                let label = mode.label();
                 let glyph = match mode {
                     MarkdownView::Live => "live",
                     MarkdownView::Source => "source",
@@ -500,20 +500,20 @@ impl Notes {
         let active = if body { self.mode == Mode::Write } else { true };
         let b = if body { &self.body } else { &self.field };
         let placeholder = if body {
-            "Start writing…"
+            i18n::t(Key::PlaceholderStartWriting)
         } else {
-            match self.mode {
-                Mode::Search => "Search notes",
-                Mode::Rename => "Filename",
-                Mode::Find => "Find text",
+            i18n::t(match self.mode {
+                Mode::Search => Key::PlaceholderSearchNotes,
+                Mode::Rename => Key::PlaceholderFilename,
+                Mode::Find => Key::PlaceholderFindText,
                 Mode::Palette => match self.menu {
-                    Menu::Blocks => "Insert a block…",
-                    Menu::Headings => "Heading level…",
-                    Menu::Table => "Table options…",
-                    Menu::All => "Type a command…",
+                    Menu::Blocks => Key::PlaceholderInsertBlock,
+                    Menu::Headings => Key::PlaceholderHeadingLevel,
+                    Menu::Table => Key::PlaceholderTableOptions,
+                    Menu::All => Key::PlaceholderTypeCommand,
                 },
-                _ => "Type a command…",
-            }
+                _ => Key::PlaceholderTypeCommand,
+            })
         };
         let mut text = if b.text.is_empty() {
             placeholder.to_owned()
@@ -643,7 +643,7 @@ impl Notes {
             field = field.child(div().flex_1().min_w_0().child(self.editor(false, p, w, cx)))
         } else {
             field = field
-                .child("Search notes")
+                .child(i18n::t(Key::PlaceholderSearchNotes))
                 .on_click(cx.listener(|s, _, _, cx| s.run(Cmd::Search, cx)))
         }
         let count = if searching {
@@ -657,9 +657,9 @@ impl Notes {
                 .p(px(12.))
                 .text_color(p.muted)
                 .child(if searching {
-                    "No matches"
+                    i18n::t(Key::SidebarNoMatches)
                 } else {
-                    "No saved notes"
+                    i18n::t(Key::SidebarNoSavedNotes)
                 })
                 .into_any_element()
         } else {
@@ -711,7 +711,7 @@ impl Notes {
                                         .when(pending, |d| {
                                             d.child(pending_dot(p).id(("draft", i)).tooltip(hint(
                                                 p,
-                                                "Unsaved changes",
+                                                i18n::t(Key::HintUnsavedChanges),
                                                 "",
                                             )))
                                         }),
@@ -724,14 +724,14 @@ impl Notes {
                                             .truncate()
                                             .text_color(p.muted)
                                             .child(if note.scratch {
-                                                "New file".to_string()
+                                                i18n::t(Key::SidebarNewFile).to_owned()
                                             } else if note.external {
                                                 note.path
                                                     .parent()
                                                     .map(|p| p.display().to_string())
                                                     .unwrap_or_default()
                                             } else if note.preview.is_empty() {
-                                                "Empty note".to_string()
+                                                i18n::t(Key::SidebarEmptyNote).to_owned()
                                             } else {
                                                 note.preview.clone()
                                             }),
@@ -857,11 +857,11 @@ impl Notes {
                     div()
                         .p(px(12.))
                         .text_color(p.muted)
-                        .child("No matching commands"),
+                        .child(i18n::t(Key::DialogNoMatchingCommands)),
                 )
             }
             for (i, &which) in self.results.iter().enumerate() {
-                let (cmd, label, _) = COMMANDS[which];
+                let (cmd, _, label, _) = COMMANDS[which];
                 let key = cmd.key(&self.settings).to_owned();
                 list = list.child(
                     div()
@@ -887,7 +887,7 @@ impl Notes {
                             ),
                             |d| d.text_color(p.danger),
                         )
-                        .child(label)
+                        .child(i18n::t(label))
                         .child(
                             div()
                                 .text_size(px(12. * self.look.scale))
@@ -908,38 +908,32 @@ impl Notes {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(16. * self.look.scale))
                     .child(if convert {
-                        "Convert to Markdown?"
+                        i18n::t(Key::DialogConvertTitle)
                     } else if discard {
-                        "Discard this draft?"
+                        i18n::t(Key::DialogDiscardTitle)
                     } else if find {
-                        "Find in document"
+                        i18n::t(Key::DialogFindTitle)
                     } else if delete {
-                        "Move note to trash?"
+                        i18n::t(Key::DialogDeleteTitle)
                     } else {
-                        "Name your note"
+                        i18n::t(Key::DialogRenameTitle)
                     }),
             );
             if convert {
                 let message = match self.current() {
-                    Some(n) if n.suggested.is_some() => {
-                        "Switch this draft to Markdown and apply the formatting.".to_string()
+                    Some(n) if n.suggested.is_some() => i18n::t(Key::DialogConvertDraft).to_owned(),
+                    Some(n) if n.external => {
+                        i18n::fmt(Key::DialogConvertExternal, &[("stem", n.stem())])
                     }
-                    Some(n) if n.external => format!(
-                        "Create {}.md with your edits and formatting. The original file stays unchanged.",
-                        n.stem()
-                    ),
-                    Some(n) => format!(
-                        "Rename this note to {}.md and apply the formatting.",
-                        n.stem()
-                    ),
-                    None => "Create a Markdown note and apply the formatting.".to_string(),
+                    Some(n) => i18n::fmt(Key::DialogConvertLibrary, &[("stem", n.stem())]),
+                    None => i18n::t(Key::DialogConvertNew).to_owned(),
                 };
                 card = card.child(div().text_color(p.muted).child(message))
             } else if discard {
                 card = card.child(
                     div()
                         .text_color(p.muted)
-                        .child("Your unsaved changes will be lost."),
+                        .child(i18n::t(Key::DialogDiscardBody)),
                 )
             } else if delete {
                 card = card
@@ -951,7 +945,7 @@ impl Notes {
                     .child(
                         div()
                             .text_color(p.muted)
-                            .child("You can recover the file from the .trash folder."),
+                            .child(i18n::t(Key::DialogDeleteBody)),
                     )
             } else {
                 card = card.child(
@@ -971,11 +965,11 @@ impl Notes {
                     .child(
                         div()
                             .id("cancel")
-                            .tooltip(hint(p, "Cancel", "Esc"))
+                            .tooltip(hint(p, i18n::t(Key::HintCancel), "Esc"))
                             .px(px(10.))
                             .py(px(7.))
                             .cursor_pointer()
-                            .child("Cancel")
+                            .child(i18n::t(Key::DialogCancel))
                             .on_click(cx.listener(|s, _, _, cx| {
                                 s.cancel(cx);
                                 cx.notify()
@@ -984,7 +978,7 @@ impl Notes {
                     .child(
                         div()
                             .id("accept")
-                            .tooltip(hint(p, "Confirm", "Enter"))
+                            .tooltip(hint(p, i18n::t(Key::HintConfirm), "Enter"))
                             .rounded(px(8.))
                             .bg(p.hover)
                             .px(px(14.))
@@ -996,15 +990,15 @@ impl Notes {
                                 p.accent
                             })
                             .child(if delete {
-                                "Delete"
+                                i18n::t(Key::DialogDelete)
                             } else if convert {
-                                "Convert"
+                                i18n::t(Key::DialogConvert)
                             } else if discard {
-                                "Discard"
+                                i18n::t(Key::DialogDiscard)
                             } else if find {
-                                "Find next"
+                                i18n::t(Key::DialogFindNext)
                             } else {
-                                "Save"
+                                i18n::t(Key::DialogSave)
                             })
                             .on_click(cx.listener(|s, _, _, cx| {
                                 s.accept(cx);
@@ -1143,21 +1137,22 @@ impl Render for Notes {
                     }),
                 )
         };
-        let label = if self.busy == Busy::Loading {
-            "Loading…"
+        let status_key = if self.busy == Busy::Loading {
+            Key::StatusLoading
         } else if !self.manual() && !self.show_pending() {
-            "Auto-save on"
+            Key::StatusAutosaveOn
         } else if self.busy == Busy::Saving {
-            "Saving…"
+            Key::StatusSaving
         } else if self.dirty {
-            "Unsaved"
+            Key::StatusUnsaved
         } else if self.current().is_some_and(|n| n.scratch) {
-            "New file"
+            Key::StatusNewFile
         } else if self.active.is_none() {
-            "New note"
+            Key::StatusNewNote
         } else {
-            "Saved"
+            Key::StatusSaved
         };
+        let label = i18n::t(status_key);
         let mut footer = div()
             .flex()
             .flex_shrink_0()
@@ -1188,7 +1183,7 @@ impl Render for Notes {
                         .flex()
                         .items_center()
                         .gap(px(5.))
-                        .when(label == "Saved", |d| {
+                        .when(status_key == Key::StatusSaved, |d| {
                             d.child(icon("check").size(px(14.)).text_color(p.muted))
                         })
                         .child(label)
@@ -1210,7 +1205,7 @@ impl Render for Notes {
                         .items_center()
                         .gap(px(7.))
                         .hover(move |d| d.text_color(p.text))
-                        .child("Commands")
+                        .child(i18n::t(Key::StatusCommands))
                         .child(
                             div()
                                 .rounded(px(5.))

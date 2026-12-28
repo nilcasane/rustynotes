@@ -1,7 +1,10 @@
 //! Session snapshots for open files and untitled documents.
 //! Manual edits stay separate from the original file until the user saves.
 mod delta;
-use crate::store::{self, Note, Store};
+use crate::{
+    i18n::{self, Key},
+    store::{self, Note, Store},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
@@ -71,9 +74,9 @@ impl Recovery {
             if snapshot.drafts.is_empty() && snapshot.draft.is_none() {
                 return Ok(());
             }
-            return Err(io::Error::other(
-                "Previous session unavailable. Save your changes before quitting.",
-            ));
+            return Err(io::Error::other(i18n::t(
+                Key::ErrPreviousSessionUnavailable,
+            )));
         }
         let disk = snapshot.compact(home)?;
         let text = toml::to_string(&disk).map_err(io::Error::other)?;
@@ -125,21 +128,36 @@ impl Recovery {
             let bytes = match fs::read(&path) {
                 Ok(bytes) => bytes,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(io::Error::other(format!("Could not read {file}: {e}"))),
+                Err(e) => {
+                    return Err(io::Error::other(i18n::fmt(
+                        Key::ErrRecoveryReadFailed,
+                        &[("file", file), ("error", &e.to_string())],
+                    )));
+                }
             };
             let Some(mut state) = std::str::from_utf8(&bytes)
                 .ok()
                 .and_then(|text| toml::from_str::<Restart>(text).ok())
             else {
                 let backup = format!("restart-{}.toml", store::serial());
-                store::move_file(&path, &home.join(&backup), false)
-                    .map_err(|e| io::Error::other(format!("Could not preserve {file}: {e}")))?;
-                *warning = Some(format!("Unreadable session preserved in {backup}"));
+                store::move_file(&path, &home.join(&backup), false).map_err(|e| {
+                    io::Error::other(i18n::fmt(
+                        Key::ErrRecoveryPreserveFailed,
+                        &[("file", file), ("error", &e.to_string())],
+                    ))
+                })?;
+                *warning = Some(i18n::fmt(
+                    Key::ErrRecoveryUnreadable,
+                    &[("backup", &backup)],
+                ));
                 continue;
             };
-            state
-                .expand(home, library)
-                .map_err(|e| io::Error::other(format!("Cannot recover {file}: {e}")))?;
+            state.expand(home, library).map_err(|e| {
+                io::Error::other(i18n::fmt(
+                    Key::ErrRecoveryCannot,
+                    &[("file", file), ("error", &e.to_string())],
+                ))
+            })?;
             *self = slot;
             state.restore(library, notes, warning);
             return Ok(Some(Box::new(state)));
@@ -157,7 +175,15 @@ impl Restart {
             }
             match library.open(path) {
                 Ok(n) => notes.push(n),
-                Err(e) => *warning = Some(format!("Could not reopen {}: {e}", path.display())),
+                Err(e) => {
+                    *warning = Some(i18n::fmt(
+                        Key::ErrRecoveryReopenFailed,
+                        &[
+                            ("path", &path.display().to_string()),
+                            ("error", &e.to_string()),
+                        ],
+                    ));
+                }
             }
         }
         let selected = self.active.clone();
@@ -180,7 +206,7 @@ impl Restart {
             }
             // Missing, changed or moved into the library: recover without a save target.
             if draft.original.is_some() {
-                *warning = Some("The original changed or is unavailable. Recovered edits as an untitled document.".into());
+                *warning = Some(i18n::t(Key::ErrRecoveryChanged).to_owned());
             }
             let ext = if crate::document::markdown(&draft.path) {
                 "md"
@@ -218,10 +244,7 @@ impl Restart {
             if !unchanged {
                 self.untitled = true;
                 self.active = None;
-                *warning = Some(
-                    "Could not safely restore the original. Your edits opened as a new document."
-                        .into(),
-                );
+                *warning = Some(i18n::t(Key::ErrRecoveryNotSafe).to_owned());
             }
         }
     }

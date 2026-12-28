@@ -1,3 +1,4 @@
+use crate::i18n::{self, Key};
 use serde::{Deserialize, Serialize};
 use std::{
     env, fs,
@@ -15,11 +16,15 @@ pub enum MarkdownView {
     Preview,
 }
 impl MarkdownView {
-    pub const OPTIONS: [(Self, &'static str); 3] = [
-        (Self::Live, "Live"),
-        (Self::Source, "Source"),
-        (Self::Preview, "Preview"),
-    ];
+    pub const ALL: [Self; 3] = [Self::Live, Self::Source, Self::Preview];
+
+    pub fn label(self) -> &'static str {
+        i18n::t(match self {
+            Self::Live => Key::ViewLive,
+            Self::Source => Key::ViewSource,
+            Self::Preview => Key::ViewPreview,
+        })
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Clone, Copy, Serialize, Deserialize)]
@@ -83,6 +88,7 @@ pub struct Settings {
     pub hotkey_enabled: bool,
     pub shortcuts: std::collections::BTreeMap<String, String>,
     pub theme: Theme,
+    pub language: String,
     pub mica: bool,
     pub startup: bool,
     pub autosave: bool,
@@ -137,6 +143,7 @@ impl Default for Settings {
             hotkey_enabled: true,
             shortcuts: Default::default(),
             theme: Theme::Auto,
+            language: "auto".into(),
             mica: true,
             startup: false,
             autosave: true,
@@ -179,7 +186,7 @@ pub fn home() -> Result<PathBuf, String> {
                 Some(default)
             }
         })
-        .ok_or("APPDATA is unavailable".into())
+        .ok_or_else(|| i18n::t(Key::ErrAppdataUnavailable).to_owned())
 }
 
 pub fn load(home: &Path) -> Result<(Settings, Session), String> {
@@ -221,16 +228,17 @@ fn normalize(home: &Path, mut settings: Settings) -> Result<Settings, String> {
         settings.hotkey = DEFAULT_HOTKEY.into();
     }
     if settings.notes_dir.as_os_str().is_empty() {
-        return Err("Specify a notes_dir in settings.toml".into());
+        return Err(i18n::t(Key::ErrSpecifyNotesDir).to_owned());
     }
     settings.notes_dir =
         std::path::absolute(home.join(settings.notes_dir)).map_err(|e| e.to_string())?;
+    settings.language = i18n::preference_code(&settings.language).into();
     settings.default_extension = settings
         .default_extension
         .trim_start_matches('.')
         .to_ascii_lowercase();
     if !matches!(settings.default_extension.as_str(), "md" | "txt") {
-        return Err("default_extension must be md or txt".into());
+        return Err(i18n::t(Key::ErrDefaultExtInvalid).to_owned());
     }
     Ok(settings)
 }
@@ -257,7 +265,10 @@ pub fn apply_preferences(home: &Path, old: &Settings, new: &Settings) -> Result<
         };
         if let Err(e) = update() {
             save_preferences(home, new, old)?;
-            return Err(format!("Could not change Windows startup: {e}"));
+            return Err(i18n::fmt(
+                Key::ErrChangeStartup,
+                &[("error", &e.to_string())],
+            ));
         }
     }
     Ok(())
@@ -269,10 +280,10 @@ pub fn save_preferences(home: &Path, old: &Settings, new: &Settings) -> Result<(
     let mut table = text.parse::<toml::Table>().map_err(|e| e.to_string())?;
     let disk: Settings = toml::from_str(&text).map_err(|e| e.to_string())?;
     if normalize(home, disk)? != *old {
-        return Err("Settings changed outside RustyNotes. Reopen the app before saving.".into());
+        return Err(i18n::t(Key::ErrSettingsChangedOutside).to_owned());
     }
     if new.notes_dir != old.notes_dir && !new.notes_dir.is_dir() {
-        return Err("Choose an available notes folder.".into());
+        return Err(i18n::t(Key::ErrChooseAvailableFolder).to_owned());
     }
     let previous = toml::Table::try_from(old).map_err(|e| e.to_string())?;
     for (key, value) in toml::Table::try_from(new).map_err(|e| e.to_string())? {
@@ -292,7 +303,9 @@ pub fn save_preferences(home: &Path, old: &Settings, new: &Settings) -> Result<(
     let updated = toml::to_string_pretty(&table).map_err(|e| e.to_string())?;
     crate::store::atomic_checked(&path, updated.as_bytes(), |tmp| {
         if fs::read(&path)? != text.as_bytes() {
-            return Err(std::io::Error::other("Settings changed while saving."));
+            return Err(std::io::Error::other(i18n::t(
+                Key::ErrSettingsChangedWhileSaving,
+            )));
         }
         crate::store::move_file(tmp, &path, true)
     })
@@ -368,6 +381,7 @@ pub enum Request {
 pub struct Launch {
     pub request: Request,
     pub theme: Option<Theme>,
+    pub lang: Option<String>,
     pub owner: Option<u32>,
     pub look_path: Option<PathBuf>,
 }
@@ -394,7 +408,7 @@ pub fn parse_at(args: Vec<String>, cwd: &Path) -> Result<Launch, String> {
     while let Some(arg) = args.next() {
         let required = |v: Option<String>| {
             v.filter(|s| !s.starts_with("--"))
-                .ok_or_else(|| format!("{arg} needs a value"))
+                .ok_or_else(|| i18n::fmt(Key::ErrFlagNeedsValue, &[("flag", &arg)]))
         };
         let cmd = match arg.as_str() {
             "--theme" => {
@@ -403,19 +417,19 @@ pub fn parse_at(args: Vec<String>, cwd: &Path) -> Result<Launch, String> {
                     "light" => Theme::Light,
                     "dark" => Theme::Dark,
                     "system" => Theme::System,
-                    _ => return Err("Unknown theme".into()),
+                    _ => return Err(i18n::t(Key::ErrUnknownTheme).to_owned()),
                 });
                 continue;
             }
             "--lang" => {
-                required(args.next())?;
+                launch.lang = Some(required(args.next())?);
                 continue;
             }
             "--quit-with" => {
                 launch.owner = Some(
                     required(args.next())?
                         .parse()
-                        .map_err(|_| "Invalid process ID")?,
+                        .map_err(|_| i18n::t(Key::ErrInvalidPid).to_owned())?,
                 );
                 continue;
             }
@@ -436,7 +450,7 @@ pub fn parse_at(args: Vec<String>, cwd: &Path) -> Result<Launch, String> {
             "--prepare-restart" => Request::Restart(
                 required(args.next())?
                     .parse()
-                    .map_err(|_| "Invalid process ID")?,
+                    .map_err(|_| i18n::t(Key::ErrInvalidPid).to_owned())?,
             ),
             "--uninstall" => Request::Uninstall,
             "--resident" => Request::Resident,
@@ -457,7 +471,7 @@ pub fn parse_at(args: Vec<String>, cwd: &Path) -> Result<Launch, String> {
             }
         };
         if action.replace(cmd).is_some() {
-            return Err("Choose one command".into());
+            return Err(i18n::t(Key::ErrChooseOneCommand).to_owned());
         }
     }
     launch.request = action.unwrap_or_default();
@@ -500,6 +514,7 @@ mod tests {
         let markdown: Settings = toml::from_str("default_extension = 'md'").unwrap();
         assert_eq!(Settings::default().default_extension, "txt");
         assert_eq!(legacy.default_extension, "txt");
+        assert_eq!(legacy.language, "auto");
         assert_eq!(markdown.default_extension, "md");
         assert_eq!(
             crate::store::filename("Plan.md", &legacy.default_extension),
@@ -519,6 +534,7 @@ mod tests {
         .unwrap();
         let (old, _) = load(&home)?;
         let mut new = old.clone();
+        new.language = "pt-BR".into();
         new.theme = Theme::Dark;
         new.default_extension = "md".into();
         new.editor.slash_commands = false;
@@ -571,6 +587,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(l.theme, Some(Theme::Black));
+        assert_eq!(l.lang.as_deref(), Some("en-US"));
         assert_eq!(
             l.request,
             Request::Open("Daily log".into(), env::current_dir().unwrap())

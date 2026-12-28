@@ -108,6 +108,7 @@ markdown_view = "live"
 hide_default_extension = true
 hide_all_extensions = false
 hotkey = "Win+Shift+N"
+language = "auto"
 theme = "auto"
 mica = true
 startup = false
@@ -116,6 +117,7 @@ autosave = true
 
 - A relative notes path resolves against the RustyNotes profile. An absolute path such as `'D:\Writing'` selects another directory. Changing this setting does not move your files.
 - The global shortcut accepts Ctrl, Alt, Shift and Win plus a letter, digit, Space or F1–F24. Set `hotkey_enabled = false` to disable it. An unavailable shortcut produces a warning.
+- Choose a language in **Preferences → General**. With `language = "auto"` (default), RustyNotes checks `look.json` for a language, then `--lang`, then the Windows display language. If none is supported, it uses English. An explicit choice overrides detection.
 - Choose `auto`, `system`, `light`, `dark` or `black`. Auto follows the RustyFiles theme, palette, accent, interface font and text size while you write. Supported materials include Mica, Mica Alt, Acrylic, Solid and HyperGlass. Black is always opaque. Set `mica = false` to disable transparency and HyperGlass.
 - Startup is opt-in. When enabled the program registers its current executable with `--resident` in the current user's Run key. Turning it off removes the entry for this installation immediately.
 - Set `RUSTYNOTES_HOME` to isolate the entire profile for development. This also suppresses startup registration.
@@ -143,7 +145,7 @@ If the on-disk bytes have changed, the app blocks the save. Use **Ctrl+Shift+S**
 
 `--create` without a title chooses Untitled. Name collisions receive numeric suffixes. With a bare name, `--open` checks the library by filename and then stem before trying the caller's directory. Use a positional path to open a specific file directly. Search opens the filtered list. A second invocation forwards a request to the existing instance for that profile. Its exit status reports delivery, and file errors appear in the window. No HyperSearch protocol is assumed. The typed requests in `src/config.rs` and pure search functions in `src/search.rs` provide the extension points.
 
-RustyFiles launch flags `--theme` and `--lang` are accepted. The UI falls back to English. `--quit-with PID` follows the lifetime of a host process. RustyNotes does not edit the host's settings, add-on manifest or file associations.
+RustyFiles launch flags `--theme` and `--lang` are accepted. Translations live in `locales/*.json` (English and Brazilian Portuguese are included), with English fallback for missing keys or unsupported languages. `--quit-with PID` follows the lifetime of a host process. RustyNotes does not edit the host's settings, add-on manifest or file associations.
 
 RustyNotes reads [the RustyFiles appearance file](https://github.com/gelenmedya/rustyfiles/blob/main/docs/addons.md) from `RUSTYFILES_LOOK` or the add-ons folder's `look.json`. It watches the folder for replacements and keeps the last valid palette if a file is incomplete. Older installations can still supply theme preferences from `settings.toml` at startup. Without a host preference, the launch theme or Windows appearance applies.
 
@@ -169,6 +171,19 @@ If another application locks a previously loaded `restart.toml`, RustyNotes save
 The optional smoke test needs an interactive desktop. It runs the release executable in a temporary profile, exercises single-instance commands and reports launch-to-file latency, working set and idle CPU time. These measurements include the test harness and vary by machine.
 
 The package script checks the Windows version metadata and PE architecture, then compares the archived executable to the build. It creates `dist\rustynotes-0.1.3-x64.zip`, its SHA-256 file and `SHA256SUMS.txt`. Pass `-Repository owner/repository` to generate a draft catalog entry for the selected architecture. See [DESIGN.md](DESIGN.md) for the architecture and reference implementations.
+
+## Translations
+
+RustyNotes embeds every `*.json` file in `locales/` at compile time via `build.rs`, keeping the app a single portable executable with zero runtime parsing overhead. Any missing key automatically falls back to `locales/en.json`.
+
+To add a new language, follow these steps.
+
+1. Copy `locales/en.json` to `locales/<bcp47>.json` (for example, `locales/es-ES.json`).
+2. Set `"_meta.name"` to the language's native display name (shown in **Preferences → General → Language**).
+3. Translate the remaining values while preserving placeholders such as `{stem}`, `{key}`, `{spec}`, and `{error}`.
+4. Run `cargo test --locked` to validate JSON syntax, keys, and placeholders.
+
+The build discovers new language files automatically. Keep every catalog complete, including the English fallback.
 
 ## Publishing a release
 

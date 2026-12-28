@@ -178,7 +178,10 @@ impl Selection {
             )
             .tooltip(move |position, _, cx| {
                 let (_, url) = links.iter().find(|(r, _)| r.contains(&position))?;
-                Some(cx.new(|_| Hint(p, "Open", url.clone().into())).into())
+                Some(
+                    cx.new(|_| Hint(p, i18n::t(Key::HintOpen), url.clone().into()))
+                        .into(),
+                )
             })
     }
 }
@@ -221,7 +224,11 @@ pub(super) fn render(
         .text_size(px(15. * scale))
         .line_height(px(23. * scale));
     if preview.0.is_empty() {
-        return body.child(div().text_color(p.muted).child("Nothing to preview yet."));
+        return body.child(
+            div()
+                .text_color(p.muted)
+                .child(i18n::t(Key::ViewNothingToPreview)),
+        );
     }
     for (i, block) in preview.0.iter().enumerate() {
         match block {
