@@ -102,7 +102,10 @@ pub fn untitled_filename(number: usize, ext: &str) -> String {
     let stem = if number == 1 {
         t(Key::GeneratedUntitled).to_owned()
     } else {
-        fmt(Key::GeneratedUntitledNumbered, &[("number", &number.to_string())])
+        fmt(
+            Key::GeneratedUntitledNumbered,
+            &[("number", &number.to_string())],
+        )
     };
     format!("{stem}.{ext}")
 }
@@ -194,14 +197,15 @@ mod tests {
         apply("ko-KR", None, None);
         assert_eq!(untitled_filename(1, "md"), "제목 없음.md");
         assert_eq!(untitled_filename(2, "txt"), "제목 없음 2.txt");
-        assert_eq!(copy_filename("Plan {number}", "md"), "Plan {number} 복사본.md");
+        assert_eq!(
+            copy_filename("Plan {number}", "md"),
+            "Plan {number} 복사본.md"
+        );
         apply("en", None, None);
         assert_eq!(untitled_filename(1, "md"), "Untitled.md");
         assert_eq!(untitled_filename(2, "txt"), "Untitled 2.txt");
         assert_eq!(copy_filename("Plan", "md"), "Plan copy.md");
     }
-
-
 
     #[test]
     fn locale_resolution_priority_and_matching() {

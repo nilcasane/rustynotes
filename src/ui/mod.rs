@@ -787,7 +787,9 @@ impl Notes {
                     Arc::from(""),
                 ),
                 Action::Duplicate => {
-                    let title = self.current().map_or(i18n::t(Key::GeneratedUntitled), Note::stem);
+                    let title = self
+                        .current()
+                        .map_or(i18n::t(Key::GeneratedUntitled), Note::stem);
                     let ext = self
                         .current()
                         .filter(|n| crate::document::library_file(&n.path))

@@ -112,7 +112,10 @@ impl Notes {
             return;
         }
         let job = match self.current() {
-            None => Job::Create(i18n::untitled_filename(1, "md"), Arc::from(self.body.text.as_str())),
+            None => Job::Create(
+                i18n::untitled_filename(1, "md"),
+                Arc::from(self.body.text.as_str()),
+            ),
             Some(n) if !n.plain_text() => return,
             Some(n) if n.scratch => {
                 let i = self.active.unwrap();

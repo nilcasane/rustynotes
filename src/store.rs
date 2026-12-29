@@ -176,7 +176,11 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
     a == b || a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
 }
 pub fn filename(name: &str, default: &str) -> String {
-    let name = if name.is_empty() { i18n::t(Key::GeneratedUntitled) } else { name };
+    let name = if name.is_empty() {
+        i18n::t(Key::GeneratedUntitled)
+    } else {
+        name
+    };
     if Path::new(name).extension().is_some() {
         name.to_owned()
     } else {
