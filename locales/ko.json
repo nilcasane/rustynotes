@@ -260,5 +260,8 @@
   "view.live": "라이브",
   "view.nothing_to_preview": "아직 미리 볼 내용이 없습니다.",
   "view.preview": "미리 보기",
-  "view.source": "원본"
+  "view.source": "원본",
+  "generated.untitled": "제목 없음",
+  "generated.untitled_numbered": "제목 없음 {number}",
+  "generated.copy": "{name} 복사본"
 }

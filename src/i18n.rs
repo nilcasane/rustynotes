@@ -97,6 +97,25 @@ pub fn apply(preferred: &str, host: Option<&str>, cli: Option<&str>) {
     );
 }
 
+/// The default name for a newly created document, not a name read from disk.
+pub fn untitled_filename(number: usize, ext: &str) -> String {
+    let stem = if number == 1 {
+        t(Key::GeneratedUntitled).to_owned()
+    } else {
+        fmt(
+            Key::GeneratedUntitledNumbered,
+            &[("number", &number.to_string())],
+        )
+    };
+    format!("{stem}.{ext}")
+}
+
+/// Suggest a new copy name without translating the user's existing filename.
+pub fn copy_filename(name: &str, ext: &str) -> String {
+    let stem = fmt(Key::GeneratedCopy, &[("name", name)]);
+    format!("{stem}.{ext}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,6 +190,21 @@ mod tests {
             let keys: BTreeSet<&String> = map.keys().filter(|k| !k.starts_with("_meta.")).collect();
             assert_eq!(keys, en_keys, "incomplete translation in {code}.json");
         }
+    }
+
+    #[test]
+    fn generated_names_follow_language_and_keep_user_text() {
+        apply("ko-KR", None, None);
+        assert_eq!(untitled_filename(1, "md"), "제목 없음.md");
+        assert_eq!(untitled_filename(2, "txt"), "제목 없음 2.txt");
+        assert_eq!(
+            copy_filename("Plan {number}", "md"),
+            "Plan {number} 복사본.md"
+        );
+        apply("en", None, None);
+        assert_eq!(untitled_filename(1, "md"), "Untitled.md");
+        assert_eq!(untitled_filename(2, "txt"), "Untitled 2.txt");
+        assert_eq!(copy_filename("Plan", "md"), "Plan copy.md");
     }
 
     #[test]

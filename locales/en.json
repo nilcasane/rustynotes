@@ -260,5 +260,8 @@
   "view.live": "Live",
   "view.nothing_to_preview": "Nothing to preview yet.",
   "view.preview": "Preview",
-  "view.source": "Source"
+  "view.source": "Source",
+  "generated.untitled": "Untitled",
+  "generated.untitled_numbered": "Untitled {number}",
+  "generated.copy": "{name} copy"
 }
