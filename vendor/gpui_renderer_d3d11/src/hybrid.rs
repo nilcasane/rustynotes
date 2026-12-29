@@ -418,7 +418,7 @@ static LOAD_THREAD_RUNNING: AtomicBool = AtomicBool::new(false);
 pub fn load_snapshot() -> LoadSnapshot {
     let load = |a: &AtomicU32| {
         let v = a.load(Ordering::Relaxed);
-        (v != NO_FIGURE).then(|| v as f32 / 10.0)
+        (v != NO_FIGURE).then_some(v as f32 / 10.0)
     };
     LoadSnapshot {
         gpu_percent: load(&GPU_X10),
