@@ -260,5 +260,8 @@
   "view.live": "Ao vivo",
   "view.nothing_to_preview": "Nada para visualizar ainda.",
   "view.preview": "Visualizar",
-  "view.source": "Código-fonte"
+  "view.source": "Código-fonte",
+  "generated.untitled": "Sem título",
+  "generated.untitled_numbered": "Sem título {number}",
+  "generated.copy": "{name} cópia"
 }

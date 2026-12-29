@@ -787,7 +787,7 @@ impl Notes {
                     Arc::from(""),
                 ),
                 Action::Duplicate => {
-                    let title = self.current().map_or("Untitled", Note::stem);
+                    let title = self.current().map_or(i18n::t(Key::GeneratedUntitled), Note::stem);
                     let ext = self
                         .current()
                         .filter(|n| crate::document::library_file(&n.path))
@@ -795,7 +795,7 @@ impl Notes {
                         .and_then(|e| e.to_str())
                         .unwrap_or(if self.markdown() { "md" } else { "txt" });
                     Job::Create(
-                        format!("{} copy.{ext}", title.chars().take(105).collect::<String>()),
+                        i18n::copy_filename(&title.chars().take(105).collect::<String>(), ext),
                         Arc::from(self.body.text.as_str()),
                     )
                 }
