@@ -91,6 +91,7 @@ pub struct Settings {
     pub language: String,
     pub mica: bool,
     pub startup: bool,
+    pub minimize_to_tray_on_close: bool,
     pub autosave: bool,
 }
 impl Settings {
@@ -146,6 +147,7 @@ impl Default for Settings {
             language: "auto".into(),
             mica: true,
             startup: false,
+            minimize_to_tray_on_close: true,
             autosave: true,
         }
     }
@@ -484,12 +486,15 @@ mod tests {
     #[test]
     fn simple_editor_keeps_custom_options() {
         let mut settings: Settings = toml::from_str("[editor]\nslash_commands = false").unwrap();
+        assert!(settings.editor_options().note_previews);
         assert!(settings.editor_options().toolbar);
         assert!(!settings.editor_options().slash_commands);
         settings.simple_editor = true;
+        assert!(!settings.editor_options().note_previews);
         assert!(!settings.editor_options().toolbar);
         assert_eq!(settings.editor_view(), MarkdownView::Source);
         settings.simple_editor = false;
+        assert!(settings.editor_options().note_previews);
         assert_eq!(settings.editor_view(), MarkdownView::Live);
         assert!(settings.editor_options().toolbar);
         assert!(!settings.editor_options().slash_commands);
@@ -533,11 +538,15 @@ mod tests {
         )
         .unwrap();
         let (old, _) = load(&home)?;
+        assert!(old.minimize_to_tray_on_close);
+        assert!(old.editor_options().note_previews);
         let mut new = old.clone();
         new.language = "pt-BR".into();
         new.theme = Theme::Dark;
+        new.minimize_to_tray_on_close = false;
         new.default_extension = "md".into();
         new.editor.slash_commands = false;
+        new.editor.note_previews = false;
         save_preferences(&home, &old, &new)?;
         assert!(load(&home)?.0 == new);
         let text = fs::read_to_string(&path).unwrap();

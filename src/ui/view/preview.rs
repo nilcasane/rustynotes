@@ -19,6 +19,10 @@ struct Selection {
 }
 
 impl ReadingView {
+    pub(in crate::ui) fn release_layouts(&mut self) {
+        self.selection.layouts = Vec::new();
+    }
+
     pub(super) fn new(source: &str) -> Self {
         Self {
             document: Preview::parse(source),

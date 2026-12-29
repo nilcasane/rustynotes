@@ -8,6 +8,33 @@ use std::{
 };
 
 fn main() {
+    // Keep a single portable executable. A cold tray and IPC-only launches
+    // should not map the editor's graphics, accessibility and profiling DLLs.
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bin=rustynotes=delayimp.lib");
+        for dll in [
+            "d3d11",
+            "d3dcompiler_47",
+            "dxgi",
+            "dcomp",
+            "dwrite",
+            "dwmapi",
+            "windowscodecs",
+            "uiautomationcore",
+            "comctl32",
+            "uxtheme",
+            "winmm",
+            "propsys",
+            "pdh",
+            "psapi",
+            "userenv",
+            "shlwapi",
+            "ole32",
+            "oleaut32",
+        ] {
+            println!("cargo:rustc-link-arg-bin=rustynotes=/DELAYLOAD:{dll}.dll");
+        }
+    }
     println!("cargo:rerun-if-changed=rustynotes.rc");
     println!("cargo:rerun-if-changed=assets/rustynotes.ico");
     generate_locales();

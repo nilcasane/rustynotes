@@ -1,25 +1,136 @@
-use std::ops::Range;
+use std::{
+    collections::VecDeque,
+    ops::{Deref, Range},
+    sync::Arc,
+};
+const HISTORY_BYTES: usize = 8 * 1024 * 1024;
 use unicode_segmentation::UnicodeSegmentation;
+
+/// The on-disk baseline, a clean editor and any views can share one allocation.
+/// Detach only on the first write, then keep String's amortized growth.
+#[derive(Debug)]
+pub enum Text {
+    Shared(Arc<str>),
+    Editing(String),
+}
+
+impl Default for Text {
+    fn default() -> Self {
+        Self::Editing(String::new())
+    }
+}
+
+impl Deref for Text {
+    type Target = str;
+    fn deref(&self) -> &str {
+        match self {
+            Self::Shared(s) => s,
+            Self::Editing(s) => s,
+        }
+    }
+}
+
+impl PartialEq<&str> for Text {
+    fn eq(&self, other: &&str) -> bool {
+        &**self == *other
+    }
+}
+
+impl Text {
+    pub fn snapshot(&self) -> Arc<str> {
+        match self {
+            Self::Shared(s) => s.clone(),
+            Self::Editing(s) => s.as_str().into(),
+        }
+    }
+
+    fn replace_range(&mut self, r: Range<usize>, value: &str) {
+        match self {
+            Self::Editing(text) => text.replace_range(r, value),
+            Self::Shared(text) => {
+                let mut next = String::with_capacity(text.len() - r.len() + value.len() + 32);
+                next.push_str(&text[..r.start]);
+                next.push_str(value);
+                next.push_str(&text[r.end..]);
+                *self = Self::Editing(next);
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct Buffer {
-    pub text: String,
+    pub text: Text,
     pub anchor: usize,
     pub head: usize,
     pub marked: Option<Range<usize>>,
-    undo: Vec<Change>,
-    redo: Vec<Change>,
+    undo: VecDeque<Change>,
+    redo: VecDeque<Change>,
+    undo_bytes: usize,
 }
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Change {
     at: usize,
     removed: String,
     inserted: String,
 }
+impl Change {
+    fn bytes(&self) -> usize {
+        self.removed.len() + self.inserted.len()
+    }
+}
+
+/// In-memory only. A tray transition must not put deleted text in restart.toml.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct History {
+    digest: Option<[u8; 32]>,
+    undo: VecDeque<Change>,
+    redo: VecDeque<Change>,
+}
 
 impl Buffer {
+    pub(crate) fn history(&self) -> Option<History> {
+        use sha2::{Digest, Sha256};
+        // Keep oversized histories in the existing editor instead of copying them.
+        let has_edits = !self.undo.is_empty() || !self.redo.is_empty();
+        if self.marked.is_some()
+            || (has_edits && self.text.len() > 4 * 1024 * 1024)
+            || self.undo_bytes + self.redo.iter().map(Change::bytes).sum::<usize>() > 256 * 1024
+        {
+            return None;
+        }
+        Some(History {
+            // Opening a large log without editing it should neither scan its
+            // contents on hide nor keep the whole editor resident.
+            digest: has_edits.then(|| Sha256::digest(self.text.as_bytes()).into()),
+            undo: self.undo.clone(),
+            redo: self.redo.clone(),
+        })
+    }
+
+    pub(crate) fn restore_history(&mut self, history: History) -> bool {
+        use sha2::{Digest, Sha256};
+        let Some(expected) = history.digest else {
+            return history.undo.is_empty() && history.redo.is_empty();
+        };
+        if expected != <[u8; 32]>::from(Sha256::digest(self.text.as_bytes())) {
+            return false;
+        }
+        self.undo = history.undo;
+        self.redo = history.redo;
+        self.undo_bytes = self.undo.iter().map(Change::bytes).sum();
+        true
+    }
+
     pub fn new(text: &str) -> Self {
         Self {
-            text: text.into(),
+            text: Text::Editing(text.to_owned()),
+            ..Self::default()
+        }
+    }
+    pub fn shared(text: Arc<str>) -> Self {
+        Self {
+            text: Text::Shared(text),
             ..Self::default()
         }
     }
@@ -66,13 +177,16 @@ impl Buffer {
         }
     }
     pub fn replace(&mut self, r: Range<usize>, s: &str) {
-        self.undo.push(Change {
+        let change = Change {
             at: r.start,
             removed: self.text[r.clone()].into(),
             inserted: s.into(),
-        });
-        if self.undo.len() > 500 {
-            self.undo.remove(0);
+        };
+        self.undo_bytes += change.bytes();
+        self.undo.push_back(change);
+        // Even a paste larger than the budget must remain undoable.
+        while self.undo.len() > 1 && (self.undo.len() > 500 || self.undo_bytes > HISTORY_BYTES) {
+            self.undo_bytes -= self.undo.pop_front().unwrap().bytes();
         }
         self.redo.clear();
         let end = r.start + s.len();
@@ -134,7 +248,7 @@ impl Buffer {
         self.select(start..start + "Column 1".len());
     }
     pub fn undo(&mut self, redo: bool) {
-        let Some(c) = (if redo { &mut self.redo } else { &mut self.undo }).pop() else {
+        let Some(c) = (if redo { &mut self.redo } else { &mut self.undo }).pop_back() else {
             return;
         };
         let (old, new) = if redo {
@@ -142,9 +256,22 @@ impl Buffer {
         } else {
             (&c.inserted, &c.removed)
         };
-        self.text.replace_range(c.at..c.at + old.len(), new);
+        let range = c.at..c.at.saturating_add(old.len());
+        if self.text.get(range.clone()) != Some(old.as_str()) {
+            self.undo.clear();
+            self.redo.clear();
+            self.undo_bytes = 0;
+            return;
+        }
+        self.text.replace_range(range, new);
         self.go(c.at + new.len(), false);
-        (if redo { &mut self.undo } else { &mut self.redo }).push(c)
+        if redo {
+            self.undo_bytes += c.bytes();
+            self.undo.push_back(c);
+        } else {
+            self.undo_bytes -= c.bytes();
+            self.redo.push_back(c);
+        }
     }
     pub fn wrap(&mut self, marker: &str) {
         let r = self.selection();
@@ -272,13 +399,84 @@ pub fn list_marker(line: &str) -> Option<(usize, String)> {
 mod tests {
     use super::*;
     #[test]
+    fn views_share_a_clean_document_until_edited() {
+        let original: Arc<str> = "📌 café".into();
+        let mut b = Buffer::shared(original.clone());
+        assert!(Arc::ptr_eq(&original, &b.text.snapshot()));
+        b.replace(0..4, "✎");
+        assert_eq!(&*original, "📌 café");
+        assert_eq!(b.text, "✎ café");
+        b.undo(false);
+        assert_eq!(b.text, &*original);
+    }
+    #[test]
+    fn tray_preserves_both_history_stacks_only_for_matching_text() {
+        let mut b = Buffer::default();
+        b.insert("Café");
+        b.insert(" 🌱");
+        b.undo(false);
+        let wire = serde_json::to_vec(&b.history().unwrap()).unwrap();
+        let mut changed = Buffer::new("Cafe");
+        assert!(!changed.restore_history(serde_json::from_slice(&wire).unwrap()));
+        changed.undo(false);
+        assert_eq!(changed.text, "Cafe");
+        let mut restored = Buffer::new("Café");
+        assert!(restored.restore_history(serde_json::from_slice(&wire).unwrap()));
+        restored.undo(false);
+        assert!(restored.text.is_empty());
+        restored.undo(true);
+        restored.undo(true);
+        assert_eq!(restored.text, "Café 🌱");
+    }
+
+    #[test]
+    fn tray_can_release_a_large_log_without_edits() {
+        let mut b = Buffer::new(&"x".repeat(4 * 1024 * 1024 + 1));
+        let history = b.history().unwrap();
+        assert!(history.digest.is_none());
+        assert!(b.restore_history(history));
+        b.insert("a");
+        assert!(b.history().is_none());
+    }
+
+    #[test]
+    fn tray_keeps_an_active_composition_or_large_history_in_memory() {
+        let mut b = Buffer::new("test");
+        b.marked = Some(0..4);
+        assert!(b.history().is_none());
+        b.marked = None;
+        b.insert(&"x".repeat(256 * 1024 + 1));
+        b.undo(false);
+        assert!(b.history().is_none());
+        b.undo(true);
+        assert_eq!(b.text.len(), 256 * 1024 + 5);
+    }
+
+    #[test]
+    fn history_limits_bytes_and_keeps_the_last_paste() {
+        let mut b = Buffer::default();
+        b.insert("a");
+        b.insert(&"x".repeat(HISTORY_BYTES));
+        assert_eq!(b.undo.len(), 1);
+        b.undo(false);
+        assert_eq!(b.text, "a");
+        assert_eq!(b.undo_bytes, 0);
+        b.undo(true);
+        assert_eq!(b.undo_bytes, HISTORY_BYTES);
+        b.undo(false);
+        b.insert("b");
+        b.undo(true);
+        assert_eq!(b.text, "ab");
+        assert_eq!(b.undo_bytes, 1);
+    }
+    #[test]
     fn format_and_unformat() {
         let mut b = Buffer::new("one\né");
         b.select(4..6);
         b.wrap("**");
-        assert_eq!(&b.text, "one\n**é**");
+        assert_eq!(b.text, "one\n**é**");
         b.wrap("**");
-        assert_eq!(&b.text, "one\né");
+        assert_eq!(b.text, "one\né");
         b.prefix("# ");
         assert_eq!(b.text, "one\n# é");
         b.prefix("# ");

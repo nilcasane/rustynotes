@@ -24,6 +24,7 @@ enum Change {
     SlashCommands,
     Toolbar,
     StatusBar,
+    NotePreviews,
     DefaultApps,
     Section(usize),
     AutoSave,
@@ -39,6 +40,7 @@ enum Change {
     Reset(Target),
     Enabled(bool),
     Startup,
+    MinimizeToTray,
     Close,
 }
 
@@ -246,6 +248,9 @@ impl Preferences {
             }
             Change::Toolbar => prefs.draft.editor.toolbar = !prefs.draft.editor.toolbar,
             Change::StatusBar => prefs.draft.editor.status_bar = !prefs.draft.editor.status_bar,
+            Change::NotePreviews => {
+                prefs.draft.editor.note_previews = !prefs.draft.editor.note_previews
+            }
             Change::AutoSave => prefs.draft.autosave = !prefs.draft.autosave,
             Change::Markdown(view) => prefs.draft.markdown_view = view,
             Change::HideDefaultExtension => {
@@ -259,6 +264,9 @@ impl Preferences {
             Change::Transparency => prefs.draft.mica = !prefs.draft.mica,
             Change::Extension(ext) => prefs.draft.default_extension = ext.into(),
             Change::Startup => prefs.draft.startup = !prefs.draft.startup,
+            Change::MinimizeToTray => {
+                prefs.draft.minimize_to_tray_on_close = !prefs.draft.minimize_to_tray_on_close
+            }
             Change::Record(target) => {
                 prefs.recording = (recording != Some(target)).then_some(target)
             }
@@ -711,6 +719,13 @@ impl Render for Preferences {
                 )))
                 .child(divider());
         }
+        let general = general
+            .child(row(i18n::t(Key::PrefsMinimizeToTray)).child(toggle(
+                "minimize-to-tray",
+                Change::MinimizeToTray,
+                draft.minimize_to_tray_on_close,
+            )))
+            .child(divider());
         let auto =
             div()
                 .flex()
@@ -923,6 +938,12 @@ impl Render for Preferences {
                                 "status-bar",
                                 Change::StatusBar,
                                 draft.editor.status_bar,
+                            )))
+                            .child(divider())
+                            .child(row(i18n::t(Key::PrefsNotePreviews)).child(toggle(
+                                "note-previews",
+                                Change::NotePreviews,
+                                draft.editor.note_previews,
                             ))),
                     )
                 }),

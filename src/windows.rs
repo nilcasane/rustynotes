@@ -1,4 +1,4 @@
-//! Native window services. The subclass only queues work, never re-enters GPUI.
+//! Native window services. The tray procedure only queues work, never re-enters GPUI.
 use crate::{
     config::{self, Launch, Request},
     i18n::{self, Key},
@@ -30,6 +30,28 @@ const TRAY: u32 = WM_APP + 213;
 const COPY: usize = 0x48594e31;
 static EVENTS: OnceLock<Sender<Launch>> = OnceLock::new();
 static RESTART: OnceLock<u32> = OnceLock::new();
+static OWNER_WATCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn can_hibernate() -> bool {
+    // A caller tracking our lifetime via --quit-with keeps the original PID.
+    !OWNER_WATCH.load(std::sync::atomic::Ordering::Relaxed)
+        && EVENTS.get().is_some_and(Sender::is_empty)
+}
+
+pub fn configure_library_search() -> io::Result<()> {
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_SEARCH_SYSTEM32, LOAD_LIBRARY_SEARCH_USER_DIRS, SetDefaultDllDirectories,
+    };
+    // Delay imports belong to Windows. Never search the folder of an opened
+    // document. Explicitly registered directories remain available to drivers.
+    if unsafe {
+        SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_USER_DIRS)
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
 
 /// RustyFiles' registered Open/Save dialog inherits this process's environment.
 /// A custom config directory or instance name selects a different instance group,
@@ -167,6 +189,19 @@ pub fn acquire(
     home: &Path,
     args: &[String],
     request: &Request,
+    resume: &mut Option<crate::hibernate::Resume>,
+) -> Result<Option<Instance>, String> {
+    let parent = crate::hibernate::parent().filter(|_| *request == Request::Resident);
+    connect(home, args, request, resume, parent, true)
+}
+
+fn connect(
+    home: &Path,
+    args: &[String],
+    request: &Request,
+    resume: &mut Option<crate::hibernate::Resume>,
+    parent: Option<u32>,
+    retry: bool,
 ) -> Result<Option<Instance>, String> {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hash = DefaultHasher::new();
@@ -180,7 +215,7 @@ pub fn acquire(
         let existing = GetLastError() == ERROR_ALREADY_EXISTS;
         let instance = Instance(guard, wide(&id));
         if !existing {
-            return Ok(Some(instance));
+            return Ok(parent.is_none().then_some(instance));
         }
         let mut ctx = Lookup {
             key: instance.1.as_ptr(),
@@ -199,6 +234,35 @@ pub fn acquire(
         }
         let mut pid = 0;
         GetWindowThreadProcessId(ctx.window, &mut pid);
+        if let Some(parent) = parent {
+            if parent != pid {
+                return Ok(None);
+            }
+            let Ok((process, path)) = running_app(pid) else {
+                return Ok(None);
+            };
+            if std::env::current_exe().ok().as_deref() != Some(&path) {
+                return Ok(None);
+            }
+            let lock = CreateMutexW(null(), 0, wide(format!("Local\\{id}-handoff")).as_ptr());
+            if lock.is_null() {
+                return Ok(None);
+            }
+            let busy = GetLastError() == ERROR_ALREADY_EXISTS;
+            let _lock = OwnedHandle::from_raw_handle(lock);
+            if busy {
+                return Ok(None);
+            }
+            let Ok(state) = crate::hibernate::receive() else {
+                return Ok(None);
+            };
+            // The profile mutex remains open across the entire transition.
+            if WaitForSingleObject(process.as_raw_handle(), 10000) != WAIT_OBJECT_0 {
+                return Ok(None);
+            }
+            *resume = Some(state);
+            return Ok(Some(instance));
+        }
         if matches!(request, Request::Restart(expected) if *expected != pid) {
             return Err(i18n::t(Key::ErrOtherProfileWindow).to_owned());
         }
@@ -255,7 +319,7 @@ pub fn acquire(
             lpData: bytes.as_mut_ptr().cast(),
         };
         let mut response = 0;
-        if SendMessageTimeoutW(
+        let sent = SendMessageTimeoutW(
             ctx.window,
             WM_COPYDATA,
             0,
@@ -263,9 +327,17 @@ pub fn acquire(
             SMTO_ABORTIFHUNG,
             3000,
             &mut response,
-        ) == 0
-            || response != 1
+        );
+        // Only retry a message that was definitely not enqueued. A timeout
+        // can mean a successful send and must not duplicate a user action.
+        if retry
+            && takeover.is_none()
+            && (response == 2 || (sent == 0 && GetLastError() == ERROR_INVALID_WINDOW_HANDLE))
         {
+            drop(instance);
+            return connect(home, args, request, resume, None, false);
+        }
+        if sent == 0 || response != 1 {
             return Err(i18n::t(Key::ErrCommandNotAccepted).to_owned());
         }
         if let Some((process, _lock)) = takeover {
@@ -360,15 +432,12 @@ fn menu(hwnd: HWND) {
     }
 }
 
-unsafe extern "system" fn subclass(
-    hwnd: HWND,
-    msg: u32,
-    wp: WPARAM,
-    lp: LPARAM,
-    _id: usize,
-    tray_icon: usize,
-) -> LRESULT {
+unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_CLOSE => {
+            dispatch(Request::Quit);
+            unsafe { PostMessageW(hwnd, WM_NULL, 0, 0) };
+        }
         WM_HOTKEY if matches!(wp, 1 | 2) => dispatch(Request::Hotkey),
         WM_COPYDATA if lp != 0 => {
             // Windows marshals the buffer for the duration of this synchronous message.
@@ -395,7 +464,13 @@ unsafe extern "system" fn subclass(
                     l.look_path = wire.look_path.filter(|p| {
                         p.is_absolute() && p.file_name() == Some(OsStr::new("look.json"))
                     });
-                    return tx.try_send(l).is_ok() as isize;
+                    if tx.is_closed() {
+                        return 2;
+                    }
+                    let accepted = tx.try_send(l).is_ok();
+                    // WM_COPYDATA is sent, not queued. Wake the cold tray's GetMessage.
+                    unsafe { PostMessageW(hwnd, WM_NULL, 0, 0) };
+                    return accepted as isize;
                 }
             }
         }
@@ -405,9 +480,10 @@ unsafe extern "system" fn subclass(
             _ => {}
         },
         m if Some(&m) == RESTART.get() && m != 0 => unsafe {
-            Shell_NotifyIconW(NIM_ADD, &notification(hwnd, tray_icon as HICON));
+            let icon = SendMessageW(hwnd, WM_GETICON, ICON_SMALL as usize, 0) as HICON;
+            Shell_NotifyIconW(NIM_ADD, &notification(hwnd, icon));
         },
-        _ => return unsafe { DefSubclassProc(hwnd, msg, wp, lp) },
+        _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
     0
 }
@@ -447,39 +523,104 @@ pub(crate) fn hotkey(spec: &str) -> Option<(u32, u32)> {
 }
 
 pub struct Native {
+    // The invisible top-level window owns IPC, tray and hotkey even when
+    // there is no editor window or Direct3D device.
+    tray: HWND,
     pub hwnd: HWND,
     hotkey_id: i32,
     instance: Instance,
     small_icon: HICON,
 }
 impl Native {
-    pub fn apply_window_icons(&self, window: HWND) {
-        // The resident editor owns both icons for the lifetime of Preferences.
-        for size in [ICON_BIG, ICON_SMALL] {
-            unsafe {
-                let icon = SendMessageW(self.hwnd, WM_GETICON, size as usize, 0);
-                if icon != 0 {
-                    SendMessageW(window, WM_SETICON, size as usize, icon);
-                }
+    pub fn retire(&self, standby: crate::hibernate::Standby) -> bool {
+        if !self.hwnd.is_null() || !can_hibernate() {
+            return false;
+        }
+        // Stop advertising the old IPC target before committing. Launchers
+        // arriving in this gap retry the lookup against the same mutex.
+        unsafe {
+            if RemovePropW(self.tray, self.instance.1.as_ptr()).is_null() {
+                return false;
             }
+            if standby.commit() {
+                if let Some(tx) = EVENTS.get() {
+                    tx.close();
+                }
+                return true;
+            }
+            SetPropW(
+                self.tray,
+                self.instance.1.as_ptr(),
+                std::ptr::dangling_mut(),
+            );
+            false
+        }
+    }
+
+    pub fn apply_window_icons(&self, window: HWND) {
+        // LoadIconW returns a shared icon. Only visible windows need the large
+        // artwork, which may use the Windows PNG decoder at higher DPI.
+        unsafe {
+            let large = LoadIconW(
+                GetModuleHandleW(null()),
+                std::ptr::without_provenance::<u16>(1),
+            );
+            if !large.is_null() {
+                SendMessageW(window, WM_SETICON, ICON_BIG as usize, large as isize);
+            }
+            SendMessageW(
+                window,
+                WM_SETICON,
+                ICON_SMALL as usize,
+                self.small_icon as isize,
+            );
         }
     }
 
     pub fn install(
-        hwnd: HWND,
         instance: Instance,
         tx: Sender<Launch>,
         spec: &str,
     ) -> Result<(Self, Option<String>), String> {
         let _ = EVENTS.set(tx);
+        // One private class per process. Using our own procedure avoids loading
+        // common controls for a hidden STATIC. HWND_MESSAGE misses broadcasts.
+        let class = wide("RustyNotes.Tray");
+        let module = unsafe { GetModuleHandleW(null()) };
+        let hwnd = unsafe {
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(tray_proc),
+                hInstance: module,
+                lpszClassName: class.as_ptr(),
+                ..Default::default()
+            };
+            if RegisterClassW(&wc) == 0 {
+                return Err(io::Error::last_os_error().to_string());
+            }
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class.as_ptr(),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                null_mut(),
+                null_mut(),
+                module,
+                null(),
+            )
+        };
+        if hwnd.is_null() {
+            return Err(io::Error::last_os_error().to_string());
+        }
         let mut error = None;
         let small_icon;
         unsafe {
             let _ = RESTART.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()));
-            let module = GetModuleHandleW(null());
             // MAKEINTRESOURCEW(1) identifies the icon group in rustynotes.rc.
             let resource = std::ptr::without_provenance::<u16>(1);
-            let large_icon = LoadIconW(module, resource);
             // Ask for the small artwork at the shell's scale instead of shrinking the taskbar icon.
             small_icon = LoadImageW(
                 module,
@@ -490,18 +631,17 @@ impl Native {
                 0,
             );
             if small_icon.is_null() {
-                return Err(io::Error::last_os_error().to_string());
-            }
-            if SetWindowSubclass(hwnd, Some(subclass), 1, small_icon as usize) == 0
-                || SetPropW(hwnd, instance.1.as_ptr(), std::ptr::dangling_mut()) == 0
-            {
                 let error = io::Error::last_os_error();
-                RemoveWindowSubclass(hwnd, Some(subclass), 1);
+                DestroyWindow(hwnd);
+                return Err(error.to_string());
+            }
+            if SetPropW(hwnd, instance.1.as_ptr(), std::ptr::dangling_mut()) == 0 {
+                let error = io::Error::last_os_error();
                 DestroyIcon(small_icon);
+                DestroyWindow(hwnd);
                 return Err(error.to_string());
             }
             let data = notification(hwnd, small_icon);
-            SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, large_icon as isize);
             SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, small_icon as isize);
             if Shell_NotifyIconW(NIM_ADD, &data) == 0 {
                 error = Some(i18n::t(Key::ErrTrayUnavailable).to_owned());
@@ -514,7 +654,8 @@ impl Native {
         }
         Ok((
             Self {
-                hwnd,
+                hwnd: null_mut(),
+                tray: hwnd,
                 hotkey_id: 1,
                 instance,
                 small_icon,
@@ -529,7 +670,7 @@ impl Native {
         }
         let (mods, key) =
             hotkey(spec).ok_or_else(|| i18n::t(Key::ErrInvalidShortcut).to_owned())?;
-        if unsafe { RegisterHotKey(self.hwnd, 3 - self.hotkey_id, mods, key) } == 0 {
+        if unsafe { RegisterHotKey(self.tray, 3 - self.hotkey_id, mods, key) } == 0 {
             return Err(i18n::fmt(Key::ErrShortcutUnavailable, &[("spec", spec)]));
         }
         Ok(())
@@ -538,7 +679,7 @@ impl Native {
     pub fn finish_hotkey(&mut self, saved: bool) {
         let next = 3 - self.hotkey_id;
         unsafe {
-            UnregisterHotKey(self.hwnd, if saved { self.hotkey_id } else { next });
+            UnregisterHotKey(self.tray, if saved { self.hotkey_id } else { next });
         }
         if saved {
             self.hotkey_id = next;
@@ -546,9 +687,18 @@ impl Native {
     }
 
     pub fn visible(&self) -> bool {
-        unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 }
+        self.shown() && unsafe { IsIconic(self.hwnd) == 0 }
+    }
+    pub fn shown(&self) -> bool {
+        !self.hwnd.is_null() && unsafe { IsWindowVisible(self.hwnd) != 0 }
     }
     pub fn show(&self, show: bool) {
+        if self.hwnd.is_null() {
+            if show {
+                dispatch(Request::Show);
+            }
+            return;
+        }
         unsafe {
             ShowWindow(
                 self.hwnd,
@@ -591,12 +741,11 @@ impl Native {
 impl Drop for Native {
     fn drop(&mut self) {
         unsafe {
-            Shell_NotifyIconW(NIM_DELETE, &notification(self.hwnd, self.small_icon));
-            RemovePropW(self.hwnd, self.instance.1.as_ptr());
-            UnregisterHotKey(self.hwnd, 1);
-            UnregisterHotKey(self.hwnd, 2);
-            RemoveWindowSubclass(self.hwnd, Some(subclass), 1);
-            SendMessageW(self.hwnd, WM_SETICON, ICON_SMALL as usize, 0);
+            Shell_NotifyIconW(NIM_DELETE, &notification(self.tray, self.small_icon));
+            RemovePropW(self.tray, self.instance.1.as_ptr());
+            UnregisterHotKey(self.tray, 1);
+            UnregisterHotKey(self.tray, 2);
+            DestroyWindow(self.tray);
             DestroyIcon(self.small_icon);
         }
     }
@@ -700,12 +849,85 @@ pub fn watch_look(
     Ok((LookWatch(stop), rx))
 }
 
+/// Ask the allocator to decommit unused pages after a window transition,
+/// without evicting live working-set pages needed on the next keystroke.
+pub fn release_unused_memory() {
+    use windows_sys::Win32::System::{
+        Memory::{HeapOptimizeResources, HeapSetInformation},
+        SystemServices::{
+            HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, HEAP_OPTIMIZE_RESOURCES_INFORMATION,
+        },
+    };
+    let info = HEAP_OPTIMIZE_RESOURCES_INFORMATION {
+        Version: HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION,
+        Flags: 0,
+    };
+    // A null heap handle selects all heaps of the current process.
+    unsafe {
+        HeapSetInformation(
+            null_mut(),
+            HeapOptimizeResources,
+            std::ptr::from_ref(&info).cast(),
+            size_of_val(&info),
+        );
+    }
+}
+
+/// Only used on entry to standby or after sustained loss of focus. First
+/// decommit free heap pages, then let Windows reclaim cold pages.
+/// The latter changes residency, not commit. It sets no permanent quota, so
+/// the editor can fault pages back in normally when the user opens a note.
+pub fn release_idle_memory() {
+    release_unused_memory();
+    // Both SIZE_T values set to -1 request a one-time working set trim.
+    // Best effort: a refusal must never prevent a launch or a clean exit.
+    unsafe {
+        SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+/// At logon and after hibernation wait for an actual user request before
+/// initializing GPUI, scanning notes or allocating graphics resources.
+pub fn wait_in_tray(events: &async_channel::Receiver<Launch>) -> Result<Launch, String> {
+    let mut entering_idle = true;
+    loop {
+        if let Ok(launch) = events.try_recv() {
+            return Ok(launch);
+        }
+        if entering_idle {
+            release_idle_memory();
+        }
+        let mut msg = MSG::default();
+        unsafe {
+            match GetMessageW(&mut msg, null_mut(), 0, 0) {
+                -1 => return Err(io::Error::last_os_error().to_string()),
+                0 => {
+                    return Ok(Launch {
+                        request: Request::Quit,
+                        ..Default::default()
+                    });
+                }
+                _ => {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                    // A dismissed popup can leave menu resources resident.
+                    // Do nothing for mouse movements or ordinary broadcasts.
+                    entering_idle = msg.message == TRAY && msg.lParam as u32 == WM_RBUTTONUP;
+                }
+            }
+        }
+    }
+}
+
 pub fn watch_owner(pid: u32) {
+    OWNER_WATCH.store(true, std::sync::atomic::Ordering::Relaxed);
+    let ui_thread = unsafe { GetCurrentThreadId() };
     std::thread::spawn(move || unsafe {
         let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
         if !h.is_null() {
             if WaitForSingleObject(h, INFINITE) == WAIT_OBJECT_0 {
-                dispatch(Request::Quit)
+                dispatch(Request::Quit);
+                PostThreadMessageW(ui_thread, WM_NULL, 0, 0);
             }
             CloseHandle(h);
         }

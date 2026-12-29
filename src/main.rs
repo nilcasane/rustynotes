@@ -2,6 +2,7 @@
 mod config;
 mod document;
 mod edit;
+mod hibernate;
 mod i18n;
 mod look;
 mod markdown;
@@ -12,8 +13,7 @@ mod ui;
 mod windows;
 
 use config::{Request, Theme};
-use gpui::{prelude::*, *};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use gpui::QuitMode;
 
 fn main() {
     if let Err(e) = start() {
@@ -25,6 +25,7 @@ fn main() {
 }
 
 fn start() -> Result<(), String> {
+    windows::configure_library_search().map_err(|e| e.to_string())?;
     let args: Vec<_> = std::env::args().skip(1).collect();
     let language = args
         .windows(2)
@@ -42,7 +43,9 @@ fn start() -> Result<(), String> {
     let home = config::home()?;
     let isolated = std::env::var_os("RUSTYNOTES_HOME").is_some();
     let marker = home.join(".startup");
-    let instance = windows::acquire(&home, &args, &launch.request);
+    let mut resume = None;
+    let instance = windows::acquire(&home, &args, &launch.request, &mut resume);
+    drop(args);
     let clear_startup = || -> std::io::Result<()> {
         if !isolated && marker.is_file() && windows::remove_startup(&home)? {
             std::fs::remove_file(&marker)?;
@@ -62,14 +65,53 @@ fn start() -> Result<(), String> {
     if launch.request == Request::Quit {
         return Ok(());
     }
-    let (settings, session) = config::load(&home)?;
-    if !isolated && settings.startup {
-        windows::enable_startup(&home).map_err(|e| e.to_string())?;
-        std::fs::write(&marker, []).map_err(|e| e.to_string())?
+    // Continue with the validated in-memory configuration, even if a separate
+    // editor has temporarily locked or partially written settings.toml.
+    let (settings, session) = if let Some(state) = &mut resume {
+        launch.lang = state.language.take();
+        launch.theme = Some(state.theme);
+        launch.look_path = state.look.take();
+        (
+            std::mem::take(&mut state.settings),
+            std::mem::take(&mut state.session),
+        )
     } else {
-        clear_startup().map_err(|e| e.to_string())?;
+        let (settings, session) = config::load(&home)?;
+        if !isolated && settings.startup {
+            windows::enable_startup(&home).map_err(|e| e.to_string())?;
+            std::fs::write(&marker, []).map_err(|e| e.to_string())?
+        } else {
+            clear_startup().map_err(|e| e.to_string())?;
+        }
+        (settings, session)
+    };
+    launch.look_path = launch
+        .look_path
+        .or_else(look::host_path)
+        .or_else(look::default_path);
+    windows::use_default_picker_session();
+    let (tx, events) = async_channel::unbounded();
+    let (native, error) = windows::Native::install(instance, tx, settings.global_key())?;
+    if launch.request == Request::Resident && error.is_none() {
+        i18n::apply(&settings.language, None, launch.lang.as_deref());
+        loop {
+            if let Some(pid) = launch.owner.take() {
+                windows::watch_owner(pid);
+            }
+            let next = windows::wait_in_tray(&events)?;
+            launch.theme = next.theme.or(launch.theme);
+            launch.lang = next.lang.or(launch.lang);
+            launch.look_path = next.look_path.or(launch.look_path);
+            launch.owner = next.owner;
+            launch.request = next.request;
+            match launch.request {
+                Request::Resident => continue,
+                Request::Quit | Request::Restart(_) => return Ok(()),
+                Request::Uninstall => return clear_startup().map_err(|e| e.to_string()),
+                _ => break,
+            }
+        }
     }
-    launch.look_path = look::host_path().or_else(look::default_path);
     let look = launch
         .look_path
         .as_deref()
@@ -80,90 +122,28 @@ fn start() -> Result<(), String> {
         look.language.as_deref(),
         launch.lang.as_deref(),
     );
-    windows::use_default_picker_session();
     let theme = if settings.theme == Theme::Auto {
         look.theme.or(launch.theme).unwrap_or(Theme::System)
     } else {
         settings.theme
     };
-    let resident = launch.request == Request::Resident;
-    gpui_platform::application().run(move |cx| {
-        let bounds = session
-            .bounds
-            .and_then(|[x, y, width, height]| {
-                if ![x, y, width, height].iter().all(|n| n.is_finite()) {
-                    return None;
-                }
-                let screen = cx
-                    .displays()
-                    .into_iter()
-                    .map(|d| d.bounds())
-                    .find(|b| b.contains(&point(px(x + 60.), px(y + 20.))))?;
-                let size = size(
-                    px(width.max(380.)).min(screen.size.width),
-                    px(height.max(280.)).min(screen.size.height),
-                );
-                let origin = point(
-                    px(x).min(screen.right() - size.width).max(screen.left()),
-                    px(y).min(screen.bottom() - size.height).max(screen.top()),
-                );
-                Some(Bounds::new(origin, size))
-            })
-            .unwrap_or_else(|| Bounds::centered(None, size(px(650.), px(455.)), cx));
-        let options = WindowOptions {
-            titlebar: Some(TitlebarOptions {
-                title: Some("RustyNotes".into()),
-                appears_transparent: true,
-                ..Default::default()
-            }),
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(380.), px(280.))),
-            show: !resident,
-            focus: !resident,
-            window_background: look.background(theme, settings.mica),
-            ..Default::default()
-        };
-        let result = cx.open_window_sync(options, move |w, cx| {
-            let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(&*w)
-                .expect("Windows window")
-                .as_raw()
-            else {
-                unreachable!()
-            };
-            let (tx, events) = async_channel::unbounded();
-            let (native, error) = windows::Native::install(
-                handle.hwnd.get() as _,
-                instance,
-                tx,
-                settings.global_key(),
-            )
-            .unwrap_or_else(|e| {
-                windows::message(&e);
-                std::process::exit(1)
-            });
-            if resident && error.is_some() {
-                native.show(true)
-            }
-            let init = ui::Init {
-                native,
-                home,
-                settings,
-                session,
-                look,
-                theme,
-                error,
-                launch,
-                events,
-            };
-            cx.new(|cx| ui::Notes::new(init, w, cx))
+    let init = ui::Init {
+        resume,
+        native,
+        home,
+        settings,
+        session,
+        look,
+        theme,
+        error,
+    };
+    gpui_platform::application()
+        .with_quit_mode(QuitMode::Explicit)
+        .run(move |cx| {
+            // Text and monochrome icons can use the same single-channel atlas
+            // in each D3D window. Color glyphs still use the color atlas.
+            cx.set_text_rendering_mode(gpui::TextRenderingMode::Grayscale);
+            ui::Notes::start(init, launch, events, cx)
         });
-        if let Err(e) = result {
-            windows::message(&i18n::fmt(
-                i18n::Key::CliOpenFailed,
-                &[("error", &e.to_string())],
-            ));
-            cx.quit()
-        }
-    });
     Ok(())
 }

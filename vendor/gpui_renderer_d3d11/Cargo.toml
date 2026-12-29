@@ -1,0 +1,51 @@
+[package]
+name = "gpui_renderer_d3d11"
+version = "0.3.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+description = "A Direct3D 11 renderer for GPUI"
+repository = "https://github.com/gelenmedya/rf-gpui"
+keywords = ["gpui", "direct3d", "d3d11", "rendering"]
+categories = ["rendering", "os::windows-apis"]
+readme = "README.md"
+
+[lib]
+path = "src/gpui_renderer_d3d11.rs"
+doctest = false
+
+[features]
+bench-support = ["headless-renderer"]
+test-support = ["headless-renderer"]
+# A renderer that draws scenes into an offscreen texture and reads them back.
+headless-renderer = ["gpui/headless-renderer"]
+
+[target.'cfg(target_os = "windows")'.dependencies]
+anyhow = "1.0.86"
+etagere = "0.3"
+gpui = { git = "https://github.com/gelenmedya/rf-gpui", rev = "53f1ec86814bedabd8a926401a0db8a3b95e85cd", default-features = false }
+gpui_util = { git = "https://github.com/gelenmedya/rf-gpui", rev = "53f1ec86814bedabd8a926401a0db8a3b95e85cd" }
+itertools = "0.14.0"
+log = { version = "0.4", default-features = false, features = ["std"] }
+parking_lot = "0.13.0"
+windows = { version = "0.62", features = [
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_System_Performance",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_WindowsProgramming",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(target_os = "windows")'.build-dependencies]
+find-msvc-tools = "0.1.11"
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+gpui = { git = "https://github.com/gelenmedya/rf-gpui", rev = "53f1ec86814bedabd8a926401a0db8a3b95e85cd", default-features = false, features = ["headless-renderer"] }
+
+[package.metadata.docs.rs]
+targets = ["x86_64-pc-windows-msvc"]

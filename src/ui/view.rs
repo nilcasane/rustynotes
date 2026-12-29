@@ -1,5 +1,7 @@
 use super::*;
 mod live;
+mod pages;
+pub(super) use pages::Pages;
 mod popup;
 mod preferences;
 mod preview;
@@ -155,8 +157,14 @@ fn icon(name: &str) -> Svg {
     svg().data(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" fill="none" stroke="black" stroke-width="{width}" stroke-linecap="round" stroke-linejoin="round"><path d="{path}"/></svg>"#).as_bytes()).size(px(17.))
 }
 
+pub(super) struct SourceText {
+    text: SharedString,
+    spans: Vec<markdown::Span>,
+    highlighted: bool,
+}
+
 fn styled(
-    text: &str,
+    text: SharedString,
     spans: &[(Range<usize>, Kind)],
     selected: Range<usize>,
     p: Palette,
@@ -228,7 +236,7 @@ fn styled(
     if pos < text.len() {
         add(pos..text.len(), Kind::Plain)
     }
-    StyledText::new(text.to_owned())
+    StyledText::new(text)
         .with_highlights(highlights)
         .with_font_family_overrides(fonts)
 }
@@ -494,7 +502,7 @@ impl Notes {
             )
             .child(self.button("pin", Cmd::Pin, self.session.pinned, p, cx))
             .child(self.button("menu", Cmd::Palette, false, p, cx))
-            .child(self.button("close", Cmd::Hide, false, p, cx))
+            .child(self.button("close", Cmd::window_close(&self.settings), false, p, cx))
     }
     fn editor(&mut self, body: bool, p: Palette, w: &Window, cx: &Context<Self>) -> Div {
         let active = if body { self.mode == Mode::Write } else { true };
@@ -515,25 +523,48 @@ impl Notes {
                 _ => Key::PlaceholderTypeCommand,
             })
         };
-        let mut text = if b.text.is_empty() {
-            placeholder.to_owned()
+        let highlight =
+            body && self.markdown() && self.settings.editor_options().source_highlighting;
+        let (text, spans): (SharedString, &[markdown::Span]) = if b.text.is_empty() {
+            (placeholder.into(), &[])
+        } else if body {
+            if self
+                .source
+                .as_ref()
+                .is_some_and(|s| s.highlighted != highlight)
+            {
+                self.source = None;
+            }
+            // Moving the caret or repainting chrome must not reparse or copy the file.
+            let source = self.source.get_or_insert_with(|| {
+                let text = if b.text.ends_with('\n') {
+                    // GPUI needs a glyph on the final empty line for hit testing.
+                    let mut padded = String::with_capacity(b.text.len() + 1);
+                    padded.push_str(&b.text);
+                    padded.push(' ');
+                    SharedString::from(padded)
+                } else {
+                    SharedString::from(b.text.snapshot())
+                };
+                let spans = if highlight {
+                    markdown::spans(&text)
+                } else {
+                    vec![]
+                };
+                SourceText {
+                    text,
+                    spans,
+                    highlighted: highlight,
+                }
+            });
+            (source.text.clone(), &source.spans)
         } else {
-            b.text.clone()
-        };
-        // A final space gives the caret a measurable last line after Enter.
-        if text.ends_with('\n') {
-            text.push(' ')
-        }
-        let spans = if body && self.markdown() && self.settings.editor_options().source_highlighting
-        {
-            markdown::spans(&text)
-        } else {
-            vec![]
+            (SharedString::from(&*b.text), &[])
         };
         let selection = if active { b.selection() } else { 0..0 };
         let show_caret =
             active && !self.sidebar_focused && selection.is_empty() && w.is_window_active();
-        let styled = styled(&text, &spans, selection, p);
+        let styled = styled(text, spans, selection, p);
         let layout = styled.layout().clone();
         let pos = b.head;
         let mut content = div()
@@ -656,7 +687,9 @@ impl Notes {
             div()
                 .p(px(12.))
                 .text_color(p.muted)
-                .child(if searching {
+                .child(if searching && self.searching.is_some() {
+                    i18n::t(Key::StatusLoading)
+                } else if searching {
                     i18n::t(Key::SidebarNoMatches)
                 } else {
                     i18n::t(Key::SidebarNoSavedNotes)
@@ -665,7 +698,8 @@ impl Notes {
         } else {
             uniform_list("notes", count, move |range, _, cx| {
                 let app = entity.read(cx);
-                range
+                let mut requests = Vec::new();
+                let rows = range
                     .map(|i| {
                         let index = if searching { app.results[i] } else { i };
                         let note = &app.notes[index];
@@ -680,6 +714,9 @@ impl Notes {
                             app.active == Some(index)
                         };
                         let previews = app.settings.editor_options().note_previews;
+                        if previews && note.needs_preview.replace(false) {
+                            requests.push((index, note.path.clone()));
+                        }
                         let height = (if previews { 60. } else { 39. })
                             + 36. * (app.look.scale - 1.).max(0.);
                         div().h(px(height + 3.)).child(
@@ -754,7 +791,11 @@ impl Notes {
                                 }),
                         )
                     })
-                    .collect()
+                    .collect();
+                if !requests.is_empty() {
+                    let _ = app.tx.send(Job::Previews(requests));
+                }
+                rows
             })
             .flex_1()
             .min_h_0()
@@ -1052,6 +1093,10 @@ impl Render for Notes {
             w.set_window_title(&title);
             self.caption = title
         }
+        if !self.native.visible() {
+            return div().id("rustynotes").track_focus(&self.focus);
+        }
+        self.start_search(cx);
         let p = Palette::new(self, w);
         let mut root = div()
             .id("rustynotes")
@@ -1071,8 +1116,11 @@ impl Render for Notes {
                 if let Some(offset) = s.sidebar_drag_offset {
                     if e.pressed_button == Some(MouseButton::Left) {
                         let width = Self::sidebar_width(w, Some((e.position.x - offset).into()));
-                        s.session.sidebar_width = Some(width.into());
-                        cx.notify();
+                        let width = Some(width.into());
+                        if s.session.sidebar_width != width {
+                            s.session.sidebar_width = width;
+                            cx.notify();
+                        }
                     } else {
                         s.end_drag(cx);
                     }
@@ -1089,7 +1137,8 @@ impl Render for Notes {
             editor_width -= Self::sidebar_width(w, self.session.sidebar_width) + px(10.);
             main = main.child(self.sidebar(p, w, cx))
         }
-        if self.markdown() && self.view_mode == MarkdownView::Preview {
+        let markdown = self.markdown();
+        if markdown && self.view_mode == MarkdownView::Preview {
             self.preview
                 .get_or_insert_with(|| ReadingView::new(&self.body.text));
         } else {
@@ -1105,14 +1154,18 @@ impl Render for Notes {
             .bg(p.content)
             .rounded(px(10.));
         let options = self.settings.editor_options();
-        if options.toolbar && (self.markdown() || options.text_toolbar) && self.can_run(Cmd::Bold) {
+        if options.toolbar && (markdown || options.text_toolbar) && self.can_run(Cmd::Bold) {
             document = document.child(self.format_bar(p, editor_width < px(400.), cx));
         }
+        let paged = !markdown && (self.body.text.len() >= 16 * 1024 || self.pages.is_some());
         let editor = if let Some(preview) = &mut self.preview {
             preview::render(preview, p, self.look.scale, cx)
-        } else if self.view_mode == MarkdownView::Live && self.markdown() {
+        } else if self.view_mode == MarkdownView::Live && markdown {
             self.live_editor(p, w, cx)
+        } else if paged {
+            self.paged_editor(p, w, cx)
         } else {
+            self.pages = None;
             let write = self.editor(true, p, w, cx);
             div()
                 .id("editor")

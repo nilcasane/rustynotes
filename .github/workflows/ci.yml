@@ -17,6 +17,8 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --check
+      - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      - name: Check offscreen rendering and atlas growth
+        run: cargo test --locked -p gpui_renderer_d3d11 -- headless::tests::clipped_and_translucent directx_atlas::tests

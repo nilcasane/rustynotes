@@ -50,13 +50,30 @@ try {
     Invoke-WebRequest "https://raw.githubusercontent.com/gelenmedya/rustyfiles/$commit/addons.json" -OutFile a/addons.json
     $original = Get-Content -Raw a/addons.json
     $list = ($original | ConvertFrom-Json).addons
-    if ($list.id -contains $entry.id) { throw 'RustyNotes is already listed.' }
-    $last = $original.LastIndexOf('}')
-    $index = $original.LastIndexOf('}', $last - 1) + 1
-    $json = ($entry | ConvertTo-Json -Depth 8) -replace '\r?\n', "`n    "
-    $updated = $original.Insert($index, ",`n    $json")
+    # Only replace our object, retaining catalog translations and host-owned metadata.
+    $doc = [System.Text.Json.JsonDocument]::Parse([string]$original, [System.Text.Json.JsonDocumentOptions]::new())
+    try {
+        $matchesById = @($doc.RootElement.GetProperty('addons').EnumerateArray() |
+            Where-Object { $_.GetProperty('id').GetString() -ceq $entry.id })
+        if ($matchesById.Count -ne 1) { throw 'Expected one existing RustyNotes entry.' }
+        $old = $matchesById[0].GetRawText()
+    } finally { $doc.Dispose() }
+    $record = $old | ConvertFrom-Json -AsHashtable
+    if ($record.source -cne $source -or [version]$record.version -ge [version]$version) {
+        throw 'Unexpected source or catalog version. Review the current listing.'
+    }
+    if (!$entry.screenshots.Count) { throw 'Missing gallery.' }
+    foreach ($image in $entry.screenshots) {
+        if (!$image.StartsWith("https://raw.githubusercontent.com/$repo/$tag/docs/screenshots/")) {
+            throw "Unexpected gallery URL: $image"
+        }
+    }
+    foreach ($key in 'version','files','icon','screenshots') { $record[$key] = $entry.$key }
+    $json = ($record | ConvertTo-Json -Depth 12) -replace '\r?\n', "`n    "
+    $updated = $original.Replace($old, $json)
     $items = ($updated | ConvertFrom-Json).addons
-    if ($items.Count -ne $list.Count + 1 -or $items[-1].id -cne 'rustynotes') { throw 'Unexpected catalog structure.' }
+    $changed = $items | Where-Object id -CEQ $entry.id
+    if ($items.Count -ne $list.Count -or $changed.version -cne $version) { throw 'Unexpected catalog structure.' }
     Set-Content b/addons.json -Value $updated -NoNewline -Encoding utf8NoBOM
     $patch = if ($Preview) { 'preview.patch' } else { 'rustyfiles.patch' }
     git -c core.autocrlf=false diff --no-index --no-prefix --output=$patch a/addons.json b/addons.json
@@ -68,9 +85,9 @@ try {
         if ($LASTEXITCODE) { throw 'Catalog patch failed validation.' }
     } finally { Pop-Location }
     @"
-# RustyNotes joins the add-on list
+# Update RustyNotes to $tag
 
-Adds [RustyNotes]($source), an MIT-licensed floating editor for plain text and Markdown, as an experimental community add-on. Only addons.json changes.
+Updates [RustyNotes]($source) and its screenshot gallery in addons.json. Existing catalog translations are preserved.
 
 $proof
 
@@ -82,7 +99,7 @@ RustyNotes has no self-updater or telemetry. Notes and HyperGlass desktop sample
 
 ## Appearance
 
-RustyNotes reads and watches look.json for theme, colors, accent, font, text scale and window material. HyperGlass uses rf-glass with Acrylic fallback. The interface is currently English only.
+RustyNotes reads and watches look.json for theme, colors, accent, font, text scale and window material. HyperGlass uses rf-glass with Acrylic fallback. The interface supports English, Brazilian Portuguese and Korean.
 
 ## Validation
 

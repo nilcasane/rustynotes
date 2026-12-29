@@ -4,19 +4,21 @@ use crate::restart::Draft;
 use std::path::Path;
 
 impl Notes {
-    fn snapshot(&mut self, uninstall: bool) -> Box<Restart> {
+    pub(super) fn snapshot(&mut self, uninstall: bool) -> Box<Restart> {
         self.save_timer = None;
         if let Some(i) = self.active
             && self.manual()
         {
             let n = &mut self.notes[i];
             n.draft = self.dirty.then(|| {
+                let text = self.body.text.snapshot();
+                self.body.text = crate::edit::Text::Shared(text.clone());
                 Box::new(Draft {
                     library: !n.external,
                     suggest_title: n.suggested.is_some(),
                     path: n.path.clone(),
                     original: (!n.scratch).then(|| n.body.clone()),
-                    text: Arc::from(self.body.text.as_str()),
+                    text,
                     anchor: self.body.anchor,
                     head: self.body.head,
                 })
@@ -37,7 +39,7 @@ impl Notes {
                 .filter_map(|n| n.draft.as_deref().cloned())
                 .collect(),
             untitled: failed_library,
-            draft: failed_library.then(|| self.body.text.clone()),
+            draft: failed_library.then(|| self.body.text.to_owned()),
             anchor: self.body.anchor,
             head: self.body.head,
             ..Default::default()
@@ -61,7 +63,9 @@ impl Notes {
             self.notes.push(Note::scratch(&self.notes, "txt"));
             self.active = Some(self.notes.len() - 1);
         } else if let Some(path) = state.active.as_ref()
-            && let Some(i) = self.index_for_path(path)
+            && let Some(i) = self
+                .index_for_path(path)
+                .filter(|&i| !self.notes[i].deferred)
         {
             self.active = Some(i);
         }
@@ -89,14 +93,22 @@ impl Notes {
     }
 
     pub(super) fn load_buffer(&mut self) {
+        debug_assert!(!self.current().is_some_and(|n| n.deferred));
+        store::trim_library(&mut self.notes, self.active);
         self.last_editor = MarkdownView::Live;
         self.set_view(self.settings.editor_view());
         let draft = self.current().and_then(|n| n.draft.as_deref());
-        let mut body =
-            Buffer::new(draft.map_or_else(|| self.current().map_or("", |n| &n.body), |d| &d.text));
+        let mut body = self.current().map_or_else(Buffer::default, |n| {
+            Buffer::shared(draft.map_or_else(|| n.body.clone(), |d| d.text.clone()))
+        });
         if let Some(d) = draft {
             body.go(d.anchor, false);
             body.go(d.head, true);
+        } else if let Some(note) = self.current() {
+            // The file may have changed length or encoding while inactive.
+            // go() clamps both ends to current UTF-8 character boundaries.
+            body.go(note.selection.0, false);
+            body.go(note.selection.1, true);
         }
         self.dirty = draft.is_some();
         self.body = body;
@@ -112,7 +124,7 @@ impl Notes {
             return;
         }
         let job = match self.current() {
-            None => Job::Create("Untitled.md".into(), Arc::from(self.body.text.as_str())),
+            None => Job::Create("Untitled.md".into(), self.body.text.snapshot()),
             Some(n) if !n.plain_text() => return,
             Some(n) if n.scratch => {
                 let i = self.active.unwrap();
@@ -133,7 +145,7 @@ impl Notes {
                 formatted.go(self.body.anchor, false);
                 formatted.go(self.body.head, true);
                 cmd.format(&mut formatted);
-                Job::MarkdownCopy(n.clone(), formatted.text.into())
+                Job::MarkdownCopy(n.clone(), formatted.text.snapshot())
             }
             Some(n) => Job::Rename(n.clone(), format!("{}.md", n.stem())),
         };
@@ -144,7 +156,7 @@ impl Notes {
     pub(super) fn find(&mut self, previous: bool) {
         self.edit_view();
         if self.mode == Mode::Find {
-            self.find_query = self.field.text.clone();
+            self.find_query = self.field.text.to_owned();
             self.mode(Mode::Write, "")
         }
         if self.find_query.is_empty() {
@@ -182,6 +194,10 @@ impl Notes {
         self.pump(cx)
     }
     pub(super) fn choose_file(&mut self, cx: &mut Context<Self>) {
+        if self.choosing_file {
+            return;
+        }
+        self.choosing_file = true;
         let response = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -191,11 +207,15 @@ impl Notes {
         cx.spawn(async move |this, cx| {
             let selection = response.await;
             let _ = this.update(cx, |s, cx| {
+                s.choosing_file = false;
                 match selection {
                     Ok(Ok(Some(paths))) => s.open_paths(&paths, cx),
                     Ok(Ok(None)) => {}
                     Ok(Err(e)) => s.error = Some(e.to_string()),
                     Err(_) => s.error = Some(i18n::t(Key::ErrFilePickerClosed).to_owned()),
+                }
+                if !s.native.shown() {
+                    s.schedule_suspend(cx);
                 }
                 cx.notify()
             });
@@ -266,11 +286,7 @@ impl Notes {
         }
         let format = self.current().map_or_else(Format::plain, |n| n.format);
         self.busy = Busy::Changing;
-        self.send(Job::SaveAs(
-            path,
-            Arc::from(self.body.text.as_str()),
-            format,
-        ))
+        self.send(Job::SaveAs(path, self.body.text.snapshot(), format))
     }
     pub(super) fn index_for_path(&self, path: &Path) -> Option<usize> {
         self.notes

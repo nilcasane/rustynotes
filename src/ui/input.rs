@@ -19,6 +19,11 @@ impl Notes {
     fn index(&self, p: Point<Pixels>) -> usize {
         let text = &self.buffer().text;
         if self.mode == Mode::Write
+            && let Some(pages) = &self.pages
+        {
+            return text.floor_char_boundary(pages.index(p).min(text.len()));
+        }
+        if self.mode == Mode::Write
             && let Some(i) = self.live.index(p)
         {
             return text.floor_char_boundary(i.min(text.len()));
@@ -102,6 +107,9 @@ impl Notes {
                 return;
             }
             let i = self.index(e.position);
+            if self.buffer().head == i {
+                return;
+            }
             self.edit().go(i, true);
             self.notify_input(false, w, cx)
         }
@@ -196,7 +204,7 @@ impl Notes {
         if self.menu == Menu::Blocks
             && (key == "escape" || (key == "backspace" && self.field.text.is_empty()))
         {
-            let literal = format!("/{}", self.field.text);
+            let literal = format!("/{}", &*self.field.text);
             self.mode(Mode::Write, "");
             if key == "escape" && !self.locked() {
                 self.body.insert(&literal);
@@ -206,10 +214,7 @@ impl Notes {
             match key {
                 "escape" => self.cancel(cx),
                 "enter" if !e.is_held => self.accept(cx),
-                _ if self.shortcut(key, m) == Some(Cmd::Quit) => {
-                    self.mode(Mode::Write, "");
-                    self.run(Cmd::Quit, cx);
-                }
+                _ if self.shortcut(key, m) == Some(Cmd::Quit) => self.run(Cmd::Quit, cx),
                 _ => {}
             }
         } else if key == "f3"
@@ -300,13 +305,23 @@ impl Notes {
                 }
                 (_, "up" | "down" | "pageup" | "pagedown") => {
                     if let Some((p, h)) = self.position(b.head) {
-                        let step = if key.starts_with("page") {
-                            self.scroll.bounds().size.height
+                        let page = key.starts_with("page");
+                        let step = if page {
+                            self.pages
+                                .as_ref()
+                                .map_or_else(|| self.scroll.bounds().size.height, |v| v.height())
                         } else {
                             h
                         };
                         let y = p.y + h * 0.5 + if key.ends_with("up") { -step } else { step };
-                        let i = self.index(point(p.x, y));
+                        let target = point(p.x, y);
+                        let i = if self.mode == Mode::Write
+                            && let Some(pages) = &self.pages
+                        {
+                            pages.vertical(b, target, h)
+                        } else {
+                            self.index(target)
+                        };
                         self.edit().go(i, m.shift)
                     }
                 }
@@ -367,6 +382,11 @@ impl Notes {
         cx.notify()
     }
     fn position(&self, i: usize) -> Option<(Point<Pixels>, Pixels)> {
+        if self.mode == Mode::Write
+            && let Some(pages) = &self.pages
+        {
+            return pages.position(i);
+        }
         if self.mode == Mode::Write
             && let Some(p) = self.live.position(i)
         {

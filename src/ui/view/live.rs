@@ -142,7 +142,7 @@ impl Builder<'_, '_> {
         } else {
             0..0
         };
-        let text = styled(&value, &styles, selection, p);
+        let text = styled(value.into(), &styles, selection, p);
         let layout = text.layout().clone();
         let i = self.app.live.pieces.len();
         if (range.start..=range.end).contains(&head)
@@ -393,6 +393,8 @@ impl Notes {
         }
     }
     pub(in crate::ui) fn set_view(&mut self, mode: MarkdownView) {
+        self.source = None;
+        self.pages = None;
         self.preview = None;
         self.view_mode = mode;
         if mode != MarkdownView::Preview {

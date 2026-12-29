@@ -29,11 +29,11 @@ try {
     $output = New-Item -ItemType Directory -Force -Path $OutputDirectory
     $name = "rustynotes-$version-$Arch.zip"
     $zip = Join-Path $output.FullName $name
-    Compress-Archive -LiteralPath $file.FullName, 'scripts/install.ps1', 'LICENSE', 'NOTICE.txt', 'README.md', 'CHANGELOG.md', 'DESIGN.md', 'rustynotes.png', 'assets' -DestinationPath $zip -Force
+    Compress-Archive -LiteralPath $file.FullName, 'scripts/install.ps1', 'LICENSE', 'vendor/gpui_renderer_d3d11/LICENSE-APACHE', 'NOTICE.txt', 'README.md', 'CHANGELOG.md', 'DESIGN.md', 'assets' -DestinationPath $zip -Force
     $archive = [IO.Compression.ZipFile]::OpenRead($zip)
     try {
         $entry = $archive.GetEntry('rustynotes.exe')
-        if (!$entry -or !$archive.GetEntry('LICENSE')) { throw 'Missing root entries' }
+        if (!$entry -or !$archive.GetEntry('LICENSE') -or !$archive.GetEntry('LICENSE-APACHE')) { throw 'Missing root entries' }
         $stream = $entry.Open()
         try {
             if ((Get-FileHash -InputStream $stream).Hash -ne (Get-FileHash $file.FullName).Hash) {
@@ -56,6 +56,15 @@ try {
         $body, '', "[Windows installation and checksum instructions]($url/blob/v$version/README.md#install)" |
             Set-Content -Encoding utf8 (Join-Path $output.FullName 'release-notes.md')
         Copy-Item -LiteralPath 'assets/rustynotes-256.png' -Destination $output.FullName -Force
+        # Publish immutable links to real window captures without shipping them in the ZIP.
+        $gallery = foreach ($image in 'studio-dark','glass','markdown','commands','light','preferences') {
+            $path = "docs/screenshots/$image.png"
+            $png = [IO.File]::ReadAllBytes((Get-Item -LiteralPath $path).FullName)
+            if ($png.Length -lt 24 -or [BitConverter]::ToString($png, 0, 8) -cne '89-50-4E-47-0D-0A-1A-0A') {
+                throw "Invalid gallery image: $path"
+            }
+            "https://raw.githubusercontent.com/$Repository/v$version/$path"
+        }
         $entry = [ordered]@{
             id = 'rustynotes'
             name = 'RustyNotes'
@@ -66,6 +75,7 @@ try {
             experimental = $true
             source = $url
             icon = "$url/releases/download/v$version/rustynotes-256.png"
+            screenshots = @($gallery)
             files = @{ $Arch = @{url = "$url/releases/download/v$version/$name"; sha256 = $hash; size = $size} }
             uninstall = '--uninstall'
             summary = 'Write plain text and Markdown notes in a floating editor with instant search.'

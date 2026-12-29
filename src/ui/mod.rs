@@ -2,6 +2,7 @@ mod appearance;
 mod files;
 mod input;
 mod shortcuts;
+mod tray;
 mod view;
 
 use crate::markdown::live::{Document, TableAction};
@@ -82,6 +83,14 @@ enum Cmd {
     Palette,
 }
 impl Cmd {
+    fn window_close(settings: &Settings) -> Self {
+        if settings.minimize_to_tray_on_close {
+            Self::Hide
+        } else {
+            Self::Quit
+        }
+    }
+
     fn format(self, body: &mut Buffer) {
         match self {
             Cmd::Check => body.checklist(),
@@ -254,6 +263,7 @@ enum SelectionSource {
 }
 #[derive(PartialEq)]
 enum Busy {
+    Opening(bool),
     Dialog,
     Ready,
     Loading,
@@ -269,6 +279,12 @@ pub struct Notes {
     look: crate::look::Look,
     launch_lang: Option<String>,
     look_watch: Option<Task<()>>,
+    look_path: Option<PathBuf>,
+    suspend_timer: Option<Task<()>>,
+    inactive_timer: Option<Task<()>>,
+    hibernate_timer: Option<Task<()>>,
+    choosing_file: bool,
+    resume: Option<crate::hibernate::Resume>,
     glass: Option<appearance::GlassWindow>,
     native: Native,
     caption: String,
@@ -293,6 +309,8 @@ pub struct Notes {
     menu_anchor: (Point<Pixels>, Pixels),
     focus: FocusHandle,
     results: Vec<usize>,
+    pending_search: Option<search::Query>,
+    searching: Option<Arc<()>>,
     cursor: usize,
     layout: Option<TextLayout>,
     dragging: bool,
@@ -301,6 +319,8 @@ pub struct Notes {
     last_editor: MarkdownView,
     live: view::LiveLayout,
     live_document: std::cell::OnceCell<std::rc::Rc<Document>>,
+    source: Option<view::SourceText>,
+    pages: Option<view::Pages>,
     sidebar_drag_offset: Option<Pixels>,
     scroll: ScrollHandle,
     list: ScrollHandle,
@@ -315,6 +335,7 @@ pub struct Notes {
 }
 
 pub struct Init {
+    pub resume: Option<crate::hibernate::Resume>,
     pub look: crate::look::Look,
     pub native: Native,
     pub home: PathBuf,
@@ -322,26 +343,21 @@ pub struct Init {
     pub session: Session,
     pub theme: Theme,
     pub error: Option<String>,
-    pub launch: Launch,
-    pub events: async_channel::Receiver<Launch>,
 }
 impl Notes {
-    pub fn new(init: Init, w: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(init: Init, cx: &mut Context<Self>) -> Self {
         let Init {
+            resume,
             native,
             home,
             settings,
             session,
             theme,
             error,
-            launch,
-            events,
             look,
         } = init;
         let (tx, replies) = store::worker(home.clone(), settings.notes_dir.clone());
         let focus = cx.focus_handle();
-        w.focus(&focus, cx);
-        native.pin(session.pinned);
         let mut app = Self {
             library_dir: settings.notes_dir.clone(),
             caption: String::new(),
@@ -354,6 +370,12 @@ impl Notes {
             launch_lang: None,
             look,
             look_watch: None,
+            look_path: None,
+            suspend_timer: None,
+            inactive_timer: None,
+            hibernate_timer: None,
+            choosing_file: false,
+            resume,
             glass: None,
             tx,
             busy: Busy::Loading,
@@ -370,6 +392,8 @@ impl Notes {
             menu_anchor: (point(px(18.), px(56.)), px(28.)),
             focus,
             results: vec![],
+            pending_search: None,
+            searching: None,
             cursor: 0,
             layout: None,
             dragging: false,
@@ -378,6 +402,8 @@ impl Notes {
             last_editor: MarkdownView::Live,
             live: Default::default(),
             live_document: Default::default(),
+            source: None,
+            pages: None,
             sidebar_drag_offset: None,
             scroll: ScrollHandle::new(),
             list: ScrollHandle::new(),
@@ -398,73 +424,7 @@ impl Notes {
             }
         })
         .detach();
-        // A hidden editor can temporarily disappear from GPUI's rendered
-        // entity map. Route commands through its stable window handle.
-        let editor = w.window_handle().downcast::<Notes>().expect("notes root");
-        cx.spawn(async move |this, cx| {
-            while let Ok(l) = events.recv().await {
-                if matches!(
-                    l.request,
-                    Request::Restart(_) | Request::Quit | Request::Uninstall
-                ) {
-                    if this
-                        .update(cx, |app, cx| app.shutdown(l.request, cx))
-                        .is_err()
-                    {
-                        break;
-                    }
-                } else {
-                    let _ = editor.update(cx, |app, w, cx| app.launch(l, false, w, cx));
-                }
-            }
-        })
-        .detach();
-        let weak = cx.weak_entity();
-        w.on_window_should_close(cx, move |_, cx| {
-            let _ = weak.update(cx, |s, cx| s.run(Cmd::Hide, cx));
-            false
-        });
-        cx.observe_window_bounds(w, |s, w, cx| {
-            if !w.is_maximized() && s.native.visible() {
-                let b = w.bounds();
-                s.session.bounds = Some([
-                    b.origin.x.into(),
-                    b.origin.y.into(),
-                    b.size.width.into(),
-                    b.size.height.into(),
-                ]);
-                s.state_timer = Some(cx.spawn(async move |this, cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(350))
-                        .await;
-                    let _ = this.update(cx, |s, _| s.persist());
-                }));
-            }
-        })
-        .detach();
-        cx.observe_window_activation(w, |s, w, cx| {
-            if !w.is_window_active() {
-                s.end_drag(cx);
-            }
-            if w.is_window_active() && s.session.pinned {
-                cx.defer(|cx| view::pin_preferences(cx, true));
-            }
-            if w.is_window_active() && s.look.backdrop == "glass" && s.glass.is_none() {
-                s.apply_material(w, cx);
-            }
-            if !w.is_window_active() && !s.manual() {
-                s.flush(cx)
-            }
-            cx.notify()
-        })
-        .detach();
-        cx.observe_window_appearance(w, |s, w, cx| {
-            s.apply_material(w, cx);
-            cx.notify()
-        })
-        .detach();
-        app.send(Job::Load);
-        app.launch(launch, true, w, cx);
+        app.send(Job::Load(app.session.last_note.clone()));
         app
     }
     fn shutdown(&mut self, request: Request, cx: &mut Context<Self>) {
@@ -517,6 +477,7 @@ impl Notes {
             }
         }
         if let Some(path) = l.look_path {
+            self.look_path = Some(path.clone());
             self.follow_look(path, w, cx);
         }
         if self.settings.theme == Theme::Auto
@@ -537,7 +498,11 @@ impl Notes {
                     Request::Resident | Request::Quit | Request::Uninstall | Request::Restart(_)
                 ))
         {
+            self.suspend_timer = None;
             self.native.show(true);
+            if self.mode == Mode::Search {
+                self.filter();
+            }
         }
         if (initial && l.request != Request::Resident)
             || (!initial
@@ -577,6 +542,14 @@ impl Notes {
         !matches!(self.busy, Busy::Ready | Busy::Saving)
     }
     fn hide(&mut self, cx: &mut Context<Self>) {
+        self.inactive_timer = None;
+        self.source = None;
+        self.pages = None;
+        self.live = Default::default();
+        self.live_document.take();
+        self.layout = None;
+        self.searching = None;
+        self.pending_search = None;
         if self.manual() && self.busy != Busy::Stopping {
             self.checkpoint();
         } else if !self.manual() {
@@ -584,7 +557,8 @@ impl Notes {
         }
         self.persist();
         self.glass = None;
-        self.native.show(false)
+        self.native.show(false);
+        self.schedule_suspend(cx);
     }
     fn queue(&mut self, a: Action, cx: &mut Context<Self>) {
         self.pending.push_back(a);
@@ -595,7 +569,7 @@ impl Notes {
         if self.dirty && self.busy == Busy::Ready {
             self.busy = Busy::Saving;
             self.saving_revision = self.revision;
-            let body = Arc::from(self.body.text.as_str());
+            let body = self.body.text.snapshot();
             if let Some(n) = self.current() {
                 self.send(Job::Save(n.clone(), body))
             } else {
@@ -604,11 +578,18 @@ impl Notes {
                     body,
                 ))
             }
-            cx.notify()
+            // Automatic writes keep the same footer and pending indicator.
+            if self.manual() {
+                cx.notify()
+            }
         }
     }
     fn changed(&mut self, cx: &mut Context<Self>) {
         if self.mode == Mode::Write {
+            self.source = None;
+            if let Some(pages) = &mut self.pages {
+                pages.reindex(&self.body.text);
+            }
             self.live_document.take();
             self.live.clear();
             if self.active.is_none() && !self.settings.autosave && !self.body.text.is_empty() {
@@ -706,6 +687,9 @@ impl Notes {
                 self.flush(cx);
                 return;
             }
+            if let Some(i) = self.active {
+                self.notes[i].selection = (self.body.anchor, self.body.head);
+            }
             let action = self.pending.pop_front().unwrap();
             let unnamed = matches!(&action, Action::Create(t) if t.is_empty());
             let job = match action {
@@ -744,11 +728,21 @@ impl Notes {
                         Job::Open(n.path.clone())
                     } else {
                         self.busy = Busy::Loading;
-                        self.send(Job::Load);
+                        self.send(Job::Load(self.session.last_note.clone()));
                         return;
                     }
                 }
                 Action::File(path) => {
+                    // For a multi-file drop, only the last document will be
+                    // displayed. Register the others without decoding them.
+                    if matches!(self.pending.front(), Some(Action::File(_))) {
+                        if self.index_for_path(&path).is_some() {
+                            continue;
+                        }
+                        self.busy = Busy::Opening(false);
+                        self.send(Job::Reference(path));
+                        return;
+                    }
                     if let Some(i) = self.index_for_path(&path)
                         && self.notes[i].draft.is_some()
                     {
@@ -759,6 +753,11 @@ impl Notes {
                 }
                 Action::Select(path, source) => {
                     if let Some(i) = self.index_for_path(&path) {
+                        if self.notes[i].deferred {
+                            self.busy = Busy::Opening(source == SelectionSource::Sidebar);
+                            self.send(Job::Open(path));
+                            return;
+                        }
                         self.select(Some(i));
                         self.sidebar_focused =
                             source == SelectionSource::Sidebar && self.session.sidebar;
@@ -777,6 +776,11 @@ impl Notes {
                                 .position(|n| !n.external && n.stem().to_lowercase() == name)
                         });
                     if let Some(i) = found {
+                        if self.notes[i].deferred {
+                            self.busy = Busy::Opening(false);
+                            self.send(Job::Open(self.notes[i].path.clone()));
+                            return;
+                        }
                         self.select(Some(i));
                         continue;
                     }
@@ -796,7 +800,7 @@ impl Notes {
                         .unwrap_or(if self.markdown() { "md" } else { "txt" });
                     Job::Create(
                         format!("{} copy.{ext}", title.chars().take(105).collect::<String>()),
-                        Arc::from(self.body.text.as_str()),
+                        self.body.text.snapshot(),
                     )
                 }
                 Action::Rename(t) => {
@@ -837,6 +841,27 @@ impl Notes {
         cx.notify()
     }
     fn reply(&mut self, r: Reply, cx: &mut Context<Self>) {
+        // Preview reads run independently of foreground operations. Their replies
+        // must never unlock an editor waiting for a save, shutdown or file open.
+        if let Reply::Previews(rows) = r {
+            for (i, path, preview) in rows {
+                let index = if self.notes.get(i).is_some_and(|n| n.path == path) {
+                    Some(i)
+                } else {
+                    self.index_for_path(&path)
+                };
+                if let Some(i) = index
+                    && self.notes[i].deferred
+                {
+                    self.notes[i].preview = preview;
+                }
+            }
+            if self.native.visible() {
+                cx.notify();
+            }
+            return;
+        }
+        let focus_list = self.busy == Busy::Opening(true);
         let saving = self.busy == Busy::Saving;
         let unnamed = self.busy == Busy::CreatingUnnamed;
         let naming = self.busy == Busy::Naming;
@@ -908,16 +933,34 @@ impl Notes {
                         })
                     })
                     .or((!self.notes.is_empty()).then_some(0));
-                self.load_buffer();
+                self.active = self.active.filter(|&i| !self.notes[i].deferred);
                 if let Some(state) = snapshot {
                     self.restore(*state);
+                } else {
+                    self.load_buffer();
                 }
                 self.scroll.set_offset(Point::default());
+                if let Some(resume) = self.resume.take() {
+                    self.restore_tray(resume);
+                }
                 self.reveal = true;
                 self.filter();
             }
             Reply::Saved(mut n) | Reply::Created(mut n) if saving => {
                 let had_draft = self.current().is_some_and(|n| n.draft.is_some());
+                // A background autosave normally changes no visible UI. Skip
+                // rebuilding the whole document for a storage acknowledgement.
+                let unchanged = !self.manual()
+                    && !self.save_failed
+                    && !had_draft
+                    && self.mode == Mode::Write
+                    && self.pending.is_empty()
+                    && self.native.visible()
+                    && self.current().is_some_and(|old| {
+                        old.path == n.path
+                            && old.format == n.format
+                            && (!self.session.sidebar || old.preview == n.preview)
+                    });
                 if let Some(i) = self.active {
                     // The user may have changed the first line during the write.
                     n.suggested = self.notes[i].suggested.take();
@@ -931,18 +974,39 @@ impl Notes {
                 }
                 self.dirty = self.revision != self.saving_revision
                     && self.body.text != self.current().map_or("", |n| &n.body);
+                if !self.dirty
+                    && let Some(n) = self.current()
+                {
+                    self.body.text = crate::edit::Text::Shared(n.body.clone());
+                }
                 self.save_failed = false;
                 if self.manual() || had_draft {
                     self.checkpoint();
+                }
+                if unchanged && !self.dirty {
+                    return;
                 }
                 self.filter();
                 if self.dirty && !self.manual() && self.save_timer.is_none() {
                     self.flush(cx)
                 }
             }
-            Reply::Opened(n) => {
+            Reply::Opened(n) if n.deferred => {
+                if self.index_for_path(&n.path).is_none() {
+                    self.notes.insert(0, n);
+                    self.active = self.active.map(|index| index + 1);
+                    self.filter();
+                }
+                // Display a multi-file drop together once its active file opens.
+                if matches!(self.pending.front(), Some(Action::File(_))) {
+                    self.pump(cx);
+                    return;
+                }
+            }
+            Reply::Opened(mut n) => {
                 if let Some(i) = self.index_for_path(&n.path) {
                     if self.notes[i].draft.is_none() {
+                        n.selection = self.notes[i].selection;
                         self.notes[i] = n;
                     }
                     self.select(Some(i))
@@ -950,6 +1014,7 @@ impl Notes {
                     self.notes.insert(0, n);
                     self.select(Some(0))
                 }
+                self.sidebar_focused = focus_list && self.session.sidebar;
                 if !matches!(self.pending.front(), Some(Action::File(_))) {
                     self.error = self.open_error.take();
                 }
@@ -1050,13 +1115,25 @@ impl Notes {
                     self.save_failed = true;
                 }
             }
-            Reply::Saved(_) => unreachable!(),
+            Reply::Saved(_) | Reply::Previews(_) => unreachable!(),
         }
         self.pump(cx);
+        // A slow write can outlast the initial tray grace period.
+        if self.busy == Busy::Ready && !self.native.shown() {
+            self.schedule_suspend(cx);
+        }
         cx.notify()
     }
     fn select(&mut self, index: Option<usize>) {
-        self.active = index;
+        // After closing, deleting or changing folders the previous index is invalid.
+        // Do not expose a preview as an editable buffer while its file is opening.
+        self.active = index.filter(|&i| !self.notes[i].deferred);
+        if let Some(i) = index
+            && self.active.is_none()
+        {
+            self.busy = Busy::Opening(false);
+            self.send(Job::Open(self.notes[i].path.clone()));
+        }
         self.save_failed = false;
         self.save_timer = None;
         self.load_buffer();
@@ -1104,6 +1181,8 @@ impl Notes {
         }
     }
     fn filter(&mut self) {
+        self.searching = None;
+        self.pending_search = None;
         self.results = match self.mode {
             Mode::Palette => {
                 let q = self.field.text.to_lowercase();
@@ -1146,13 +1225,59 @@ impl Notes {
                 }
                 hits.into_iter().map(|(_, i)| i).collect()
             }
-            Mode::Search => search::matches(&self.notes, &self.field.text),
+            Mode::Search if self.field.text.trim().is_empty() => (0..self.notes.len()).collect(),
+            Mode::Search => {
+                let editing = self
+                    .active
+                    .filter(|_| self.dirty)
+                    .map(|i| (i, &*self.body.text));
+                let query = search::Query::new(&self.notes, &self.field.text, editing);
+                let hits = query.titles();
+                self.pending_search = Some(query);
+                hits
+            }
             _ => Vec::new(),
         };
         self.cursor = self.cursor.min(self.results.len().saturating_sub(1))
     }
+    fn start_search(&mut self, cx: &mut Context<Self>) {
+        let Some(query) = self.pending_search.take() else {
+            return;
+        };
+        let token = Arc::downgrade(self.searching.insert(Arc::new(())));
+        let store = store::Store(self.library_dir.clone());
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(75))
+                .await;
+            if token.strong_count() == 0 {
+                return;
+            }
+            let worker = token.clone();
+            let hits = cx
+                .background_executor()
+                .spawn(async move { query.run(&store, || worker.strong_count() == 0) })
+                .await;
+            if token.strong_count() == 0 {
+                return;
+            }
+            let _ = this.update(cx, |s, cx| {
+                s.searching = None;
+                let selected = s.results.get(s.cursor).copied();
+                s.results = hits;
+                s.cursor = selected
+                    .and_then(|i| s.results.iter().position(|&n| n == i))
+                    .unwrap_or(0);
+                s.scroll_results();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
     fn run(&mut self, c: Cmd, cx: &mut Context<Self>) {
-        if self.mode.prompt() || matches!(self.busy, Busy::Dialog | Busy::Stopping) {
+        if (self.mode.prompt() && c != Cmd::Quit)
+            || matches!(self.busy, Busy::Dialog | Busy::Stopping)
+        {
             return;
         }
         if !self.can_run(c) {

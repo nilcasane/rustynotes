@@ -173,7 +173,12 @@ impl Restart {
             if notes.iter().any(|n| store::same_path(&n.path, path)) {
                 continue;
             }
-            match library.open(path) {
+            let file = if self.active.as_deref() == Some(path) {
+                library.open(path)
+            } else {
+                library.reopen_inactive(path)
+            };
+            match file {
                 Ok(n) => notes.push(n),
                 Err(e) => {
                     *warning = Some(i18n::fmt(
@@ -187,16 +192,36 @@ impl Restart {
             }
         }
         let selected = self.active.clone();
+        if let Some(n) = notes
+            .iter_mut()
+            .find(|n| n.deferred && Some(&n.path) == selected.as_ref())
+        {
+            match library.open(&n.path) {
+                Ok(full) => *n = full,
+                Err(e) => *warning = Some(format!("{}: {e}", n.title)),
+            }
+        }
         for mut draft in self.drafts.drain(..) {
-            let existing = notes.iter_mut().find(|n| {
+            let mut existing = notes.iter_mut().find(|n| {
                 !n.scratch && n.external != draft.library && store::same_path(&n.path, &draft.path)
             });
-            if let Some(n) = existing {
+            if let Some(n) = existing.as_deref_mut()
+                && n.deferred
+                && let Ok(full) = library.open(&n.path)
+            {
+                *n = full;
+            }
+            if let Some(n) = existing
+                && !n.deferred
+            {
                 if draft.text == n.body {
                     // A save completed just before the previous checkpoint.
                     continue;
                 }
                 if draft.original.as_ref() == Some(&n.body) {
+                    // Recovery decoded the same baseline from the draft and
+                    // the backing file. Keep a single allocation after validation.
+                    draft.original = Some(n.body.clone());
                     if draft.library && draft.suggest_title {
                         n.suggest_from(&draft.text);
                     }
@@ -255,6 +280,77 @@ mod tests {
     use super::*;
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+    #[test]
+    fn restore_defers_even_small_external_files_except_active_and_drafts() -> io::Result<()> {
+        let home = std::env::temp_dir().join(store::serial());
+        fs::create_dir(&home)?;
+        let library = Store(home.join("Notes"));
+        let files = ["active.log", "background.log", "draft.log"].map(|name| home.join(name));
+        let text = "sample".repeat(4);
+        for path in &files {
+            fs::write(path, &text)?;
+        }
+        let mut session = Restart {
+            files: files.to_vec(),
+            active: Some(files[0].clone()),
+            drafts: vec![Draft {
+                library: false,
+                suggest_title: false,
+                path: files[2].clone(),
+                original: Some(text.clone().into()),
+                text: "pending".into(),
+                anchor: 0,
+                head: 0,
+            }],
+            ..Default::default()
+        };
+        let mut notes = Vec::new();
+        let mut warning = None;
+        session.restore(&library, &mut notes, &mut warning);
+        assert!(warning.is_none());
+        assert_eq!(&*notes[0].body, text);
+        assert!(notes[1].deferred && notes[1].body.is_empty());
+        assert_eq!(&*library.open(&notes[1].path)?.body, text);
+        assert_eq!(&*notes[2].body, text);
+        assert!(Arc::ptr_eq(
+            &notes[2].body,
+            notes[2].draft.as_ref().unwrap().original.as_ref().unwrap()
+        ));
+        assert_eq!(&*notes[2].draft.as_ref().unwrap().text, "pending");
+        fs::remove_dir_all(home)
+    }
+
+    #[test]
+    fn restore_compares_drafts_against_the_entire_file() -> io::Result<()> {
+        let home = std::env::temp_dir().join(store::serial());
+        fs::create_dir(&home)?;
+        let library = Store(home.clone());
+        let path = home.join("Large.txt");
+        let original = "abc".repeat(6000);
+        fs::write(&path, &original)?;
+        let mut notes = vec![library.open(&path)?];
+        notes[0].unload();
+        let mut session = Restart {
+            drafts: vec![Draft {
+                library: true,
+                suggest_title: false,
+                path: path.clone(),
+                original: Some(original.clone().into()),
+                text: "pending".into(),
+                anchor: 0,
+                head: 0,
+            }],
+            ..Default::default()
+        };
+        session.restore(&library, &mut notes, &mut None);
+        store::trim_library(&mut notes, None);
+        assert_eq!(notes.len(), 1);
+        assert!(!notes[0].deferred);
+        assert_eq!(&*notes[0].draft.as_ref().unwrap().text, "pending");
+        assert_eq!(fs::read_to_string(path)?, original);
+        fs::remove_dir_all(home)
+    }
 
     #[test]
     fn manual_library_draft_restores_without_writing_the_note() -> io::Result<()> {

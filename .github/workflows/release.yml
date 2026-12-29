@@ -72,6 +72,9 @@ jobs:
               throw "Catalog data does not match $name"
             }
             if (!$entry) { $entry = $part }
+            if (!$part.screenshots.Count -or ($part.screenshots -join ',') -cne ($entry.screenshots -join ',')) {
+              throw "Missing or inconsistent gallery for $arch"
+            }
             $entry.files[$arch] = $file
             "$hash  $name"
           }

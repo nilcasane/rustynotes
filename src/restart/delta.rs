@@ -39,7 +39,51 @@ pub(crate) struct Patch {
 
 // Line matching separates distant edits. Trim the unchanged ends of each
 // changed block at Unicode boundaries, even for single-line documents.
+fn trimmed_edit(a: usize, before: &str, after: &str) -> Edit {
+    let prefix = before
+        .chars()
+        .zip(after.chars())
+        .take_while(|(x, y)| x == y)
+        .map(|(x, _)| x.len_utf8())
+        .sum::<usize>();
+    let suffix = before[prefix..]
+        .chars()
+        .rev()
+        .zip(after[prefix..].chars().rev())
+        .take_while(|(x, y)| x == y)
+        .map(|(x, _)| x.len_utf8())
+        .sum::<usize>();
+    Edit {
+        start: a + prefix,
+        end: a + before.len() - suffix,
+        insert: after[prefix..after.len() - suffix].to_owned(),
+    }
+}
+
+// The common typing case doesn't need two full arrays of line slices or
+// a time-limited diff. Fall back for insertions, deletions and broad rewrites.
+fn sparse_changes(old: &str, new: &str) -> Option<Vec<Edit>> {
+    let mut before = old.split_inclusive('\n');
+    let mut after = new.split_inclusive('\n');
+    let mut edits = Vec::new();
+    let mut offset = 0;
+    for line in &mut before {
+        let other = after.next()?;
+        if line != other {
+            if edits.len() == 16 || line.ends_with('\n') != other.ends_with('\n') {
+                return None;
+            }
+            edits.push(trimmed_edit(offset, line, other));
+        }
+        offset += line.len();
+    }
+    after.next().is_none().then_some(edits)
+}
+
 fn changes(old: &str, new: &str) -> Vec<Edit> {
+    if let Some(edits) = sparse_changes(old, new) {
+        return edits;
+    }
     let diff = TextDiff::configure()
         .timeout(Duration::from_millis(25))
         .diff_lines(old, new);
@@ -55,26 +99,7 @@ fn changes(old: &str, new: &str) -> Vec<Edit> {
             .map(|s| s.len())
             .sum::<usize>();
         if op.tag() != DiffTag::Equal {
-            let before = &old[a..end];
-            let after = &new[b..next];
-            let prefix = before
-                .chars()
-                .zip(after.chars())
-                .take_while(|(x, y)| x == y)
-                .map(|(x, _)| x.len_utf8())
-                .sum::<usize>();
-            let suffix = before[prefix..]
-                .chars()
-                .rev()
-                .zip(after[prefix..].chars().rev())
-                .take_while(|(x, y)| x == y)
-                .map(|(x, _)| x.len_utf8())
-                .sum::<usize>();
-            edits.push(Edit {
-                start: a + prefix,
-                end: end - suffix,
-                insert: after[prefix..after.len() - suffix].to_owned(),
-            });
+            edits.push(trimmed_edit(a, &old[a..end], &new[b..next]));
         }
         a = end;
         b = next;
@@ -197,6 +222,16 @@ impl Restart {
 mod tests {
     use super::*;
     use crate::restart::{FILE, Recovery};
+
+    #[test]
+    fn sparse_edits_track_original_offsets_and_fall_back_for_line_breaks() {
+        let edits = sparse_changes("a🌍\nb\nc", "hello\nb\nc!").unwrap();
+        assert_eq!(edits.len(), 2);
+        assert_eq!((edits[0].start, edits[0].end), (0, 5));
+        assert_eq!(edits[1].start, "a🌍\nb\nc".len());
+        assert!(sparse_changes("a\nb", "a\nnew\nb").is_none());
+        assert!(sparse_changes("a", "a\n").is_none());
+    }
 
     #[test]
     fn small_edits_reuse_one_base_and_clear_after_save() -> io::Result<()> {

@@ -2,7 +2,9 @@
 
 A native Windows 11 text editor with an autosaved notes library. Press **Ctrl+O** to open a file, **Win+Shift+N** to show or hide the window and **Ctrl+K** for commands.
 
-![RustyNotes on Windows 11 with the sidebar and inline Markdown](rustynotes.png)
+![RustyNotes on Windows 11 with the sidebar and inline Markdown](https://raw.githubusercontent.com/nilcasane/rustynotes/main/docs/screenshots/studio-dark.png)
+
+[View all six screenshots](https://github.com/nilcasane/rustynotes/tree/main/docs/screenshots)
 
 RustyNotes is an independent community add-on for [RustyFiles](https://github.com/gelenmedya/rustyfiles). The same executable works on its own. It uses Rust 2024, [rf-gpui](https://github.com/gelenmedya/rf-gpui), Direct3D 11 and Win32. Notes stay on disk. No browser, account, network service or updater is required.
 
@@ -10,13 +12,13 @@ The per-user installer adds `rustynotes` to your user PATH. Open a new terminal 
 
 ## Install
 
-1. Download `rustynotes-0.1.3-x64.zip` for Windows 11 on Intel or AMD, or `rustynotes-0.1.3-arm64.zip` for Windows 11 on Arm. Compare its SHA-256 with the accompanying `.zip.sha256` from a trusted source.
+1. Download `rustynotes-0.1.4-x64.zip` for Windows 11 on Intel or AMD, or `rustynotes-0.1.4-arm64.zip` for Windows 11 on Arm. Compare its SHA-256 with the accompanying `.zip.sha256` from a trusted source.
 2. Extract the archive to a permanent folder and run `rustynotes.exe`. The local build is unsigned.
 3. Start typing. An empty workspace creates a file on the first edit. Click the title to rename it. Click the leftmost icon to show the note list.
-4. The close button closes a standalone file or hides the library. Use the tray icon or launch the executable again to bring it back. To exit, use **Ctrl+Q** or **Quit** in the tray menu.
+4. By default, **X** and **Alt+F4** hide the editor in the system tray. Turn off **Preferences → General → Minimize to tray on close** to quit instead. RustyNotes saves your session and pending drafts before exiting. **Ctrl+Q** and **Quit** in the tray menu always quit the app.
 
 ```powershell
-$zip = 'rustynotes-0.1.3-x64.zip'
+$zip = 'rustynotes-0.1.4-x64.zip'
 if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne ((Get-Content "$zip.sha256" -Raw) -split '\s+')[0]) {
     throw 'Checksum mismatch'
 }
@@ -41,7 +43,9 @@ Open and Save As use the registered Windows file dialogs. When RustyFiles handle
 - **New note titles** follow the first line until you press **Ctrl+S**. With Auto-save enabled, switching notes or quitting also sets the title. **F2** sets a custom name. If the name already exists, RustyNotes adds a number.
 - **New text files** start with **Ctrl+Shift+N**. Saving opens the Windows Save As dialog. Use **Ctrl+Shift+S** to write a UTF-8 copy of a document under a different name. Saving a recognized type directly in the library makes it an autosaved note.
 
-Open accepts plain text with any extension or none, including source code, logs, CSV, JSON, XML and configuration files. The editor displays raw text. Binary documents such as DOCX, PDF and images are unsupported. Files are loaded into memory, so very large logs can be slow.
+Open accepts plain text with any extension or none, including source code, logs, CSV, JSON, XML and configuration files. Binary documents such as DOCX, PDF and images are unsupported.
+
+When opening several files, RustyNotes displays the last one and lists the others by path. It reads a file on selection and releases its contents when you switch away from a saved document. The sidebar can read short previews and content search can read files in the background. Returning to a saved file picks up external edits and restores the cursor within the current editor session. The active file, pending edits and their original text still need memory. Very large active documents can take time to open.
 
 RustyNotes detects UTF-8 with or without a BOM, UTF-16 LE/BE with a BOM and falls back to Windows-1252. Check the encoding in the status bar before editing older files. Normal saves retain the detected encoding. Mixed line endings are normalized to the first line ending on edit. New standalone files start with UTF-8 and CRLF.
 
@@ -51,7 +55,7 @@ Hover over a toolbar control to see its action and keyboard shortcut. In a TXT f
 
 Markdown styling applies to `.md`, `.markdown`, `.mdown`, `.mkd` and `.mdx`. Headings, emphasis, strong text, code spans, fenced code, lists and completed tasks are styled in place. Enter continues a list, and Enter on an empty marker exits it. Click the brackets of a task to toggle it. Other files use literal text, tabs and line breaks.
 
-**Preferences → Editor** lets you toggle the slash menu, formatting toolbar and status bar. **Simple mode** hides extra controls and displays Markdown as plain text. Turn it off to restore your previous settings. Errors remain visible.
+**Preferences → Editor** lets you toggle the slash menu, formatting toolbar, status bar and **Note previews**. Previews are on by default. Turn them off for a compact, title-only sidebar. **Simple mode** hides previews and extra controls and displays Markdown as plain text. Turn it off to restore your previous settings. Errors remain visible.
 
 Use the three view buttons at the right of the Markdown toolbar to choose **Live**, **Source** or **Preview**. Set the default under **Preferences → Appearance → Markdown**. Live shows formatting as you type. Source exposes every delimiter. Preview is read-only.
 
@@ -112,6 +116,7 @@ language = "auto"
 theme = "auto"
 mica = true
 startup = false
+minimize_to_tray_on_close = true
 autosave = true
 ```
 
@@ -123,6 +128,8 @@ autosave = true
 - Set `RUSTYNOTES_HOME` to isolate the entire profile for development. This also suppresses startup registration.
 
 The library indexes common text types directly inside the notes folder, including Markdown, TXT, logs, CSV, configuration and source files. The full list is in `src/document.rs` in the source checkout. Unlisted types can still be opened explicitly as standalone files. Titles hide the extension of the default format unless you change this in **Preferences → General**. Rename and Save As show the actual filename. Unreadable notes are skipped with a warning. Subfolders are excluded. Use **Ctrl+R** after external edits.
+
+At startup the library reads the active note and a limited set of small notes. Other sidebar previews load as they scroll into view. Search shows title matches first, then checks content in the background, including pending edits. A new search cancels the previous scan. Opening or searching a large file still requires decoding the whole file.
 
 The disk worker coalesces library edits over 240 ms and syncs a temporary file in the destination folder before replacing a document. Switching notes and quitting wait for pending writes. A crash can lose changes still in memory. An interrupted write may leave a `.rustynotes-*.tmp` file in the same folder. Compare it with the document before recovering it.
 
@@ -170,7 +177,31 @@ If another application locks a previously loaded `restart.toml`, RustyNotes save
 
 The optional smoke test needs an interactive desktop. It runs the release executable in a temporary profile, exercises single-instance commands and reports launch-to-file latency, working set and idle CPU time. These measurements include the test harness and vary by machine.
 
-The package script checks the Windows version metadata and PE architecture, then compares the archived executable to the build. It creates `dist\rustynotes-0.1.3-x64.zip`, its SHA-256 file and `SHA256SUMS.txt`. Pass `-Repository owner/repository` to generate a draft catalog entry for the selected architecture. See [DESIGN.md](DESIGN.md) for the architecture and reference implementations.
+Run `./scripts/measure.ps1 -Notes 1000 -Runs 3` in PowerShell 7 to benchmark a release build with a tiny active note and 1,000 additional 33,024-byte text files. Use `-Executable` to compare a previous build. Each invocation creates a separate temporary profile with a solid theme. The script measures time until the window title reflects the active note, private bytes, working set and CPU time over three idle seconds with the editor visible and hidden. Disk caches affect startup times.
+
+Use `./scripts/measure.ps1 -Notes 0 -Documents 4 -DeepTray -Runs 3` to measure a small active note and three external files. Add `-DocumentKiB 2048` to make each external file 2 MiB. The script starts in the tray, opens the documents, waits for deep sleep after hiding the editor and times a second activation. Use `-Tray` instead to also support older builds that stay in the same process. Private bytes, resident private pages and the full working set (including shared libraries) are different counters. GPU memory is reported when Windows exposes it.
+
+For a comparison without interrupting your work, use `./scripts/measure-windows.ps1 -Baseline path\to\previous\rustynotes.exe`. The script uses a separate, inactive Windows desktop and temporary profiles. It measures the editor with a short note and a 4,096-line log, hides the editor and checks draft recovery. If Windows has no notification area there, the resident process shows the editor and the script skips tray counters.
+
+### Tray memory
+
+Quick toggles reuse the window. After about 1.2 seconds with the editor hidden and Preferences closed, RustyNotes releases the editor window and graphics session. After another 1.5 seconds it checkpoints the session and hands the tray to a fresh process running the same executable. The PID changes. The shortcut and tray menu remain available without keeping a renderer or a process per note. The Windows tray waits for messages without polling. Editor graphics libraries load on demand. The active document's undo history travels through a private pipe and is restored only if the path and text still match. Open search fields and the command palette can resume without writing the query to disk. Manual drafts remain separate from the original files.
+
+An open dialog, an unfinished edit, an error, a large history or a host lifetime binding (`--quit-with`) can keep the editor process alive. If the checkpoint or handoff fails, the current process stays available. To release the tray too, use **Ctrl+Q** or **Quit**.
+
+On entry to native tray standby, RustyNotes releases unused heap pages and asks Windows to trim its working set once. It repeats the request if you dismiss the tray menu without opening the editor. There is no periodic trim or memory cap. Windows can bring pages back on demand, so waking may take longer under memory pressure.
+
+Run `./scripts/measure.ps1 -TrayOnly -Runs 3` to sample a single idle tray process with a temporary profile. The target is **500 KiB of private resident memory** (`PrivateWorkingSetKiB`) after settling. The total working set includes shared libraries. Private committed memory (`PrivateMiB`) includes pages outside the working set and can exceed this target.
+
+### Open editor memory
+
+RustyNotes uses a [project-local Direct3D 11 renderer](vendor/gpui_renderer_d3d11/README.md) with two swap-chain buffers, ordered 2D composition, smaller initial glyph textures and on-demand shader creation. This Cargo override applies only to builds rooted in this workspace. Other applications keep their own GPUI renderer.
+
+The visible window keeps its text renderer and Direct3D surfaces. RustyNotes requests a one-time working set trim after the editor has been inactive for three seconds with no other window open. Switching back before that cancels the request. The active editor never runs a periodic memory trim.
+
+Use `./scripts/measure-windows.ps1 -Extended -Baseline path\to\previous\rustynotes.exe` to compare four 4 MiB files, a return to a small note and frames during three edits. The script sends activation and deactivation messages to the test window on the isolated desktop, then checks cursor restoration and autosave. Switching times include the CLI process and title detection.
+
+The package script checks the Windows version metadata and PE architecture, then compares the archived executable to the build. It creates `dist\rustynotes-0.1.4-x64.zip`, its SHA-256 file and `SHA256SUMS.txt`. Pass `-Repository owner/repository` to generate a draft catalog entry for the selected architecture. See [DESIGN.md](DESIGN.md) for the architecture and reference implementations.
 
 ## Translations
 
@@ -187,11 +218,11 @@ The build discovers new language files automatically. Keep every catalog complet
 
 ## Publishing a release
 
-The [Windows release workflow](.github/workflows/release.yml) follows the [RustyGroups release process](https://github.com/k1rkman/rustygroups/blob/main/.github/workflows/release.yml). A manual run builds downloadable artifacts only. Pushing a tag such as `v0.1.3` that matches `Cargo.toml` triggers publication after the x64 tests and both Windows builds succeed.
+The [Windows release workflow](.github/workflows/release.yml) follows the [RustyGroups release process](https://github.com/k1rkman/rustygroups/blob/main/.github/workflows/release.yml). A manual run builds downloadable artifacts only. Pushing a tag such as `v0.1.4` that matches `Cargo.toml` triggers publication after the x64 tests and both Windows builds succeed.
 
 GitHub Actions verifies the size and SHA-256 of each ZIP and publishes the x64 and ARM64 archives, checksums, icon and combined `addons-entry.json` in a single release. Use that release's JSON for the RustyFiles catalog. Locally packaged ZIPs can have different hashes.
 
-For the first RustyFiles submission, run `./scripts/prepare-rustyfiles-pr.ps1` in PowerShell 7 after the tagged workflow succeeds. It checks the workflow, uploader, downloads and catalog metadata, then writes a patch and PR draft under `target/rustyfiles-pr/v<version>`. Apply the patch to a clean RustyFiles checkout and follow the [catalog test instructions](https://github.com/gelenmedya/rustyfiles/blob/main/docs/addons.md#the-list-entry). Record actual results in the draft before submitting.
+To update the RustyFiles listing, run `./scripts/prepare-rustyfiles-pr.ps1` in PowerShell 7 after the tagged workflow succeeds. It checks the workflow, uploader, downloads and catalog metadata, then writes a patch and PR draft under `target/rustyfiles-pr/v<version>`. The update preserves catalog translations and links to the screenshots in the release tag. Apply the patch to a clean RustyFiles checkout and follow the [catalog test instructions](https://github.com/gelenmedya/rustyfiles/blob/main/docs/addons.md#the-list-entry). Record actual results in the draft before submitting.
 
 To review the wording before publication, package x64 with `-Repository nilcasane/rustynotes -OutputDirectory target/rustyfiles-pr/local`, then run the preparation script with `-Preview`. This local preview uses unpublished URLs and local hashes. Never submit it.
 

@@ -1,6 +1,6 @@
 //! Text formats are determined by the contents. Only editor behavior depends on the extension.
 use crate::i18n::{self, Key};
-use std::{io, path::Path};
+use std::{borrow::Cow, io, path::Path};
 
 pub fn markdown(path: &Path) -> bool {
     matches!(
@@ -153,7 +153,7 @@ impl Format {
         }
         Ok(())
     }
-    pub fn decode(raw: &[u8]) -> io::Result<(Self, String)> {
+    pub fn decode(raw: &[u8]) -> io::Result<(Self, Cow<'_, str>)> {
         Self::check_prefix(&raw[..raw.len().min(8192)])?;
         let (encoding, text) = if raw.starts_with(b"\xff\xfe") || raw.starts_with(b"\xfe\xff") {
             let little = raw[0] == 0xff;
@@ -170,28 +170,33 @@ impl Format {
             let text = char::decode_utf16(words)
                 .collect::<Result<String, _>>()
                 .map_err(|_| invalid(i18n::t(Key::ErrInvalidUtf16)))?;
-            (if little { Encoding::Le } else { Encoding::Be }, text)
+            (
+                if little { Encoding::Le } else { Encoding::Be },
+                Cow::Owned(text),
+            )
         } else if let Some(data) = raw.strip_prefix(b"\xef\xbb\xbf") {
             (
                 Encoding::Utf8Bom,
-                std::str::from_utf8(data)
-                    .map_err(|_| invalid(i18n::t(Key::ErrInvalidUtf8)))?
-                    .to_owned(),
+                Cow::Borrowed(
+                    std::str::from_utf8(data).map_err(|_| invalid(i18n::t(Key::ErrInvalidUtf8)))?,
+                ),
             )
         } else if let Ok(s) = std::str::from_utf8(raw) {
-            (Encoding::Utf8, s.to_owned())
+            (Encoding::Utf8, Cow::Borrowed(s))
         } else {
             (
                 Encoding::Western,
-                raw.iter()
-                    .map(|&b| {
-                        if (128..160).contains(&b) {
-                            WESTERN[(b - 128) as usize]
-                        } else {
-                            char::from(b)
-                        }
-                    })
-                    .collect(),
+                Cow::Owned(
+                    raw.iter()
+                        .map(|&b| {
+                            if (128..160).contains(&b) {
+                                WESTERN[(b - 128) as usize]
+                            } else {
+                                char::from(b)
+                            }
+                        })
+                        .collect(),
+                ),
             )
         };
         validate_text(&text)?;
@@ -201,7 +206,14 @@ impl Format {
             _ => "\n",
         };
         let text = if text.contains('\r') {
-            text.replace("\r\n", "\n").replace('\r', "\n")
+            let mut normalized = String::with_capacity(text.len());
+            let mut parts = text.split('\r');
+            normalized.push_str(parts.next().unwrap_or_default());
+            for part in parts {
+                normalized.push('\n');
+                normalized.push_str(part.strip_prefix('\n').unwrap_or(part));
+            }
+            Cow::Owned(normalized)
         } else {
             text
         };
@@ -212,7 +224,7 @@ impl Format {
         let text = if self.eol == "\n" {
             text.into()
         } else {
-            std::borrow::Cow::Owned(text.replace('\n', self.eol))
+            Cow::Owned(text.replace('\n', self.eol))
         };
         let mut bytes = Vec::with_capacity(text.len());
         match self.encoding {
@@ -262,6 +274,14 @@ fn validate_text(text: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn utf8_is_borrowed_until_normalization_is_needed() {
+        let (_, clean) = Format::decode("¡Hola!\n".as_bytes()).unwrap();
+        assert!(matches!(clean, Cow::Borrowed(_)));
+        let (_, mixed) = Format::decode(b"a\r\nb\rc\n\r\r\n").unwrap();
+        assert_eq!(mixed, "a\nb\nc\n\n\n");
+    }
+
     #[test]
     fn text_roundtrip() {
         for raw in [

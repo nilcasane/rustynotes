@@ -4,6 +4,7 @@ use crate::{
     i18n::{self, Key},
     restart::{Draft, Recovery, Restart},
 };
+use sha2::{Digest, Sha256};
 use std::{
     ffi::OsStr,
     fs::{self, OpenOptions},
@@ -74,6 +75,14 @@ pub(crate) fn atomic_checked(
     result
 }
 
+pub fn trim_library(notes: &mut [Note], active: Option<usize>) {
+    for (i, n) in notes.iter_mut().enumerate() {
+        if Some(i) != active && !n.deferred {
+            n.unload();
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Note {
     pub title: String,
@@ -81,24 +90,32 @@ pub struct Note {
     // and unsaved scratch documents have a live filename suggestion.
     pub suggested: Option<String>,
     pub body: Arc<str>,
-    pub index: Arc<str>,
+    pub deferred: bool,
+    pub needs_preview: std::cell::Cell<bool>,
     pub preview: String,
     pub path: PathBuf,
     pub external: bool,
     pub scratch: bool,
     pub draft: Option<Box<Draft>>,
     pub format: Format,
-    original: Option<Arc<[u8]>>,
+    pub selection: (usize, usize),
+    // Only needed when decoding changed bytes (CRLF, BOM, legacy encodings).
+    // Never use normalized text to check for external edits in these files.
+    original: Option<Box<[u8; 32]>>,
 }
 impl Note {
     pub fn from_disk(path: PathBuf, raw: Vec<u8>, external: bool) -> io::Result<Self> {
+        Self::from_bytes(path, &raw, external)
+    }
+
+    fn from_bytes(path: PathBuf, raw: &[u8], external: bool) -> io::Result<Self> {
         let title = path
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| io::Error::other(i18n::t(Key::ErrInvalidFilename)))?
             .to_owned();
-        let (format, text) = Format::decode(&raw)?;
-        let original = (text.as_bytes() != raw).then(|| raw.into());
+        let (format, text) = Format::decode(raw)?;
+        let original = (text.as_bytes() != raw).then(|| Box::new(Sha256::digest(raw).into()));
         let body: Arc<str> = text.into();
         let preview = body
             .lines()
@@ -108,26 +125,41 @@ impl Note {
             .chars()
             .take(70)
             .collect();
-        let lower = body.to_lowercase();
-        let index = if lower == *body {
-            body.clone()
-        } else {
-            lower.into()
-        };
         Ok(Self {
             title,
             suggested: None,
             path,
             body,
-            index,
+            deferred: false,
+            needs_preview: std::cell::Cell::new(false),
             preview,
             original,
             format,
             external,
             scratch: false,
             draft: None,
+            selection: (0, 0),
         })
     }
+    fn reference(path: PathBuf, external: bool) -> io::Result<Self> {
+        let mut note = Self::from_bytes(path, &[], external)?;
+        note.deferred = true;
+        if !external {
+            note.needs_preview.set(true);
+            note.preview = "…".into();
+        }
+        Ok(note)
+    }
+    // Both library and external files reopen through Job::Open on selection.
+    // Never evict unsaved data or a pending title change.
+    pub fn unload(&mut self) {
+        if !self.scratch && self.draft.is_none() && self.suggested.is_none() {
+            self.body = Arc::default();
+            self.original = None;
+            self.deferred = true;
+        }
+    }
+
     pub fn scratch(notes: &[Note], ext: &str) -> Self {
         let mut number = 1;
         loop {
@@ -166,8 +198,26 @@ impl Note {
     pub fn markdown(&self) -> bool {
         document::markdown(&self.path)
     }
-    fn bytes(&self) -> &[u8] {
-        self.original.as_deref().unwrap_or(self.body.as_bytes())
+    fn matches_disk(&self, mut file: fs::File) -> io::Result<bool> {
+        let mut buf = [0; 32 * 1024];
+        let mut digest = Sha256::new();
+        let mut remaining = self.body.as_bytes();
+        loop {
+            let len = file.read(&mut buf)?;
+            if len == 0 {
+                return Ok(match &self.original {
+                    Some(expected) => digest.finalize().as_slice() == expected.as_slice(),
+                    None => remaining.is_empty(),
+                });
+            }
+            if self.original.is_some() {
+                digest.update(&buf[..len]);
+            } else if let Some(rest) = remaining.strip_prefix(&buf[..len]) {
+                remaining = rest;
+            } else {
+                return Ok(false);
+            }
+        }
     }
     pub fn stem(&self) -> &str {
         self.path
@@ -277,8 +327,10 @@ fn markdown_error(e: io::Error) -> io::Error {
 pub type FolderResult = async_channel::Sender<Result<(), String>>;
 pub enum Job {
     ChangeFolder(Box<crate::config::Settings>, PathBuf, FolderResult),
-    Load,
+    Load(Option<String>),
+    Previews(Vec<(usize, PathBuf)>),
     Open(PathBuf),
+    Reference(PathBuf),
     SaveAs(PathBuf, Arc<str>, Format),
     MarkdownCopy(Note, Arc<str>),
     Create(String, Arc<str>),
@@ -289,8 +341,10 @@ pub enum Job {
     State(Session),
     Restart(Session, Box<Restart>),
     Checkpoint(Box<Restart>),
+    Hibernate(Session, Box<Restart>, async_channel::Sender<bool>),
 }
 pub enum Reply {
+    Previews(Vec<(usize, PathBuf, String)>),
     ChangedFolder(PathBuf, Vec<Note>, Option<String>, FolderResult),
     Loaded(Vec<Note>, Option<String>, Option<Box<Restart>>),
     Created(Note),
@@ -337,18 +391,34 @@ impl Store {
         !path.parent().is_some_and(|p| same_path(p, &self.0)) || !document::library_file(path)
     }
     pub(crate) fn open(&self, path: &Path) -> io::Result<Note> {
+        self.read_file(path, false)
+    }
+
+    // External rows display the parent directory. During recovery the active
+    // document and any draft baselines are loaded separately by Restart.
+    pub(crate) fn reopen_inactive(&self, path: &Path) -> io::Result<Note> {
+        self.read_file(path, true)
+    }
+
+    fn read_file(&self, path: &Path, defer: bool) -> io::Result<Note> {
         let path = std::path::absolute(path)?;
         let metadata = fs::symlink_metadata(&path)?;
         if !metadata.is_file() {
             return Err(io::Error::other(i18n::t(Key::ErrSelectRegularFile)));
         }
         let external = self.external(&path);
+        if defer {
+            return Note::reference(path, external);
+        }
         // Avoid allocating an entire large binary dragged in from Explorer.
         let data = if metadata.len() > 8192 {
             let mut file = fs::File::open(&path)?;
             let mut data = Vec::with_capacity(8192);
             Read::by_ref(&mut file).take(8192).read_to_end(&mut data)?;
             Format::check_prefix(&data)?;
+            data.reserve(
+                (metadata.len().min(16 * 1024 * 1024) as usize).saturating_sub(data.len()),
+            );
             file.read_to_end(&mut data)?;
             data
         } else {
@@ -356,6 +426,34 @@ impl Store {
         };
         Note::from_disk(path, data, external)
     }
+    fn summary(&self, path: PathBuf) -> io::Result<String> {
+        if !fs::symlink_metadata(&path)?.is_file() {
+            return Err(io::Error::other(i18n::t(Key::ErrSelectRegularFile)));
+        }
+        let mut bytes = Vec::with_capacity(1024);
+        fs::File::open(&path)?.take(1024).read_to_end(&mut bytes)?;
+        Format::check_prefix(&bytes)?;
+        // A preview can end inside a UTF-8 character or UTF-16 surrogate pair.
+        // Only a full open establishes the actual encoding and writable baseline.
+        if bytes.starts_with(b"\xff\xfe") || bytes.starts_with(b"\xfe\xff") {
+            if let Some(pair) = bytes.last_chunk::<2>() {
+                let unit = if bytes[0] == 0xff {
+                    u16::from_le_bytes(*pair)
+                } else {
+                    u16::from_be_bytes(*pair)
+                };
+                if (0xd800..=0xdbff).contains(&unit) {
+                    bytes.truncate(bytes.len() - 2);
+                }
+            }
+        } else if let Err(e) = std::str::from_utf8(&bytes)
+            && e.error_len().is_none()
+        {
+            bytes.truncate(e.valid_up_to());
+        }
+        Ok(Note::from_disk(path, bytes, false)?.preview)
+    }
+
     fn load(&self) -> io::Result<Reply> {
         fs::create_dir_all(&self.0)?;
         let mut notes = Vec::new();
@@ -366,8 +464,17 @@ impl Store {
             if !document::library_file(&path) {
                 continue;
             }
-            match self.open(&path) {
-                Ok(n) => notes.push((entry.metadata()?.modified()?, n)),
+            let Ok(meta) = entry.metadata() else {
+                skipped += 1;
+                continue;
+            };
+            if !meta.is_file() || meta.is_symlink() {
+                continue;
+            }
+            // Folder enumeration never needs the contents. Visible sidebar
+            // rows request a short prefix separately from the active document.
+            match Note::reference(path, false) {
+                Ok(n) => notes.push((meta.modified()?, n)),
                 Err(_) => skipped += 1,
             }
         }
@@ -379,18 +486,37 @@ impl Store {
             None,
         ))
     }
+    fn load_selected(&self, notes: &mut [Note], last: Option<&str>, warning: &mut Option<String>) {
+        let preferred = last.and_then(|name| {
+            notes
+                .iter()
+                .position(|n| !n.external && n.title == name)
+                .or_else(|| notes.iter().position(|n| !n.external && n.stem() == name))
+        });
+        if let Some(n) = notes.get_mut(preferred.unwrap_or(0))
+            && n.deferred
+        {
+            match self.open(&n.path) {
+                Ok(full) => *n = full,
+                Err(e) => *warning = Some(format!("{}: {e}", n.title)),
+            }
+        }
+    }
+
     fn check(&self, n: &Note) -> io::Result<()> {
         let metadata = fs::symlink_metadata(&n.path)?;
-        if !metadata.is_file()
-            || metadata.len() != n.bytes().len() as u64
-            || fs::read(&n.path)? != n.bytes()
+        if n.deferred
+            || !metadata.is_file()
+            || (n.original.is_none() && metadata.len() != n.body.len() as u64)
+            || !n.matches_disk(fs::File::open(&n.path)?)?
         {
             return Err(io::Error::other(i18n::t(Key::ErrFileChangedOnDisk)));
         }
         Ok(())
     }
     fn save(&self, n: &Note, body: &str, format: Format) -> io::Result<Note> {
-        let mut saved = Note::from_disk(n.path.clone(), format.encode(body)?, n.external)?;
+        let bytes = format.encode(body)?;
+        let mut saved = Note::from_bytes(n.path.clone(), &bytes, n.external)?;
         if &*saved.body != body {
             return Err(io::Error::other(i18n::t(Key::ErrAmbiguousEncoding)));
         }
@@ -398,7 +524,7 @@ impl Store {
         saved.format = format;
         // A writable parent does not imply write access to this document.
         OpenOptions::new().write(true).open(&n.path)?;
-        atomic_checked(&n.path, saved.bytes(), |tmp| {
+        atomic_checked(&n.path, &bytes, |tmp| {
             self.check(n)?;
             // Replace an existing document, retaining its Windows ACL and alternate streams.
             // Both UTF-16 paths live through the synchronous call. No optional arguments.
@@ -421,17 +547,34 @@ impl Store {
     }
     fn run(&self, job: Job) -> io::Result<Reply> {
         match job {
-            Job::Load => self.load(),
-            Job::Open(path) => Ok(match self.open(&path) {
-                Ok(n) => Reply::Opened(n),
-                Err(e) => Reply::OpenFailed(format!(
-                    "{}: {e}",
-                    path.file_name().unwrap_or_default().to_string_lossy()
-                )),
-            }),
+            Job::Previews(paths) => Ok(Reply::Previews(
+                paths
+                    .into_iter()
+                    .map(|(i, path)| {
+                        let preview = self.summary(path.clone()).unwrap_or_else(|e| e.to_string());
+                        (i, path, preview)
+                    })
+                    .collect(),
+            )),
+            Job::Load(last) => {
+                let mut reply = self.load()?;
+                if let Reply::Loaded(notes, warning, _) = &mut reply {
+                    self.load_selected(notes, last.as_deref(), warning);
+                }
+                Ok(reply)
+            }
+            Job::Open(ref path) | Job::Reference(ref path) => Ok(
+                match self.read_file(path, matches!(job, Job::Reference(_))) {
+                    Ok(n) => Reply::Opened(n),
+                    Err(e) => Reply::OpenFailed(format!(
+                        "{}: {e}",
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    )),
+                },
+            ),
             Job::Create(name, body) => self.unique_name(name, |dest| {
-                let n = Note::from_disk(dest, body.as_bytes().to_vec(), false)?;
-                atomic(&n.path, n.bytes(), false)?;
+                let n = Note::from_bytes(dest, body.as_bytes(), false)?;
+                atomic(&n.path, body.as_bytes(), false)?;
                 Ok(Reply::Created(n))
             }),
             Job::FinalizeName(mut n, name) => {
@@ -458,12 +601,13 @@ impl Store {
             Job::MarkdownCopy(n, body) => {
                 let path = n.path.with_extension("md");
                 let format = n.format.utf8_copy();
-                let mut copy = Note::from_disk(path, format.encode(&body)?, true)?;
+                let bytes = format.encode(&body)?;
+                let mut copy = Note::from_bytes(path, &bytes, true)?;
                 if copy.body != body {
                     return Err(io::Error::other(i18n::t(Key::ErrMdCopyPreserveText)));
                 }
                 copy.format = format;
-                atomic(&copy.path, copy.bytes(), false).map_err(markdown_error)?;
+                atomic(&copy.path, &bytes, false).map_err(markdown_error)?;
                 Ok(Reply::SavedAs(copy))
             }
             Job::SaveAs(path, body, format) => {
@@ -475,9 +619,10 @@ impl Store {
                     self.save(&self.open(&path)?, &body, format)?
                 } else {
                     let external = self.external(&path);
-                    let mut n = Note::from_disk(path, format.encode(&body)?, external)?;
+                    let bytes = format.encode(&body)?;
+                    let mut n = Note::from_bytes(path, &bytes, external)?;
                     n.format = format;
-                    atomic(&n.path, n.bytes(), false)?;
+                    atomic(&n.path, &bytes, false)?;
                     n
                 };
                 Ok(Reply::SavedAs(saved))
@@ -531,7 +676,30 @@ pub fn worker(
             atomic(&home.join("session.toml"), text.as_bytes(), true)
         };
         for job in rx {
-            let mut reply = match job {
+            let reply = match job {
+                Job::Load(last) if initial => {
+                    // Resolve recovery first. An active external file supersedes
+                    // the last library selection, which may be very large.
+                    let mut reply = store
+                        .load()
+                        .unwrap_or_else(|e| Reply::Failed(e.to_string()));
+                    if let Reply::Loaded(notes, warning, snapshot) = &mut reply {
+                        initial = false;
+                        match recovery.load(&home, &store, notes, warning) {
+                            Ok(state) => *snapshot = state,
+                            Err(e) => *warning = Some(e.to_string()),
+                        }
+                        if !snapshot.as_ref().is_some_and(|s| {
+                            s.untitled
+                                || s.active.as_ref().is_some_and(|path| {
+                                    notes.iter().any(|n| !n.deferred && n.path == *path)
+                                })
+                        }) {
+                            store.load_selected(notes, last.as_deref(), warning);
+                        }
+                    }
+                    reply
+                }
                 Job::ChangeFolder(old, path, done) => {
                     let next = Store(path.clone());
                     let prepare = || -> Result<_, String> {
@@ -563,6 +731,15 @@ pub fn worker(
                     Ok(()) => continue,
                     Err(e) => Reply::StateError(e.to_string()),
                 },
+                Job::Hibernate(session, snapshot, ready) => {
+                    // A locked or unreadable older checkpoint must never replace
+                    // the live session on wake. Keep the worker alive on failure.
+                    let saved = recovery != Recovery::Blocked
+                        && recovery.save(&home, &snapshot).is_ok()
+                        && persist(session).is_ok();
+                    let _ = ready.try_send(saved);
+                    continue;
+                }
                 Job::Restart(session, snapshot) => match recovery.save(&home, &snapshot) {
                     Ok(()) => {
                         // Window geometry is secondary to recovering the user's work.
@@ -586,13 +763,6 @@ pub fn worker(
                     .run(j)
                     .unwrap_or_else(|e| Reply::Failed(e.to_string())),
             };
-            if initial && let Reply::Loaded(notes, warning, snapshot) = &mut reply {
-                initial = false;
-                match recovery.load(&home, &store, notes, warning) {
-                    Ok(state) => *snapshot = state,
-                    Err(e) => *warning = Some(e.to_string()),
-                }
-            }
             if out.send_blocking(reply).is_err() {
                 break;
             }
@@ -604,6 +774,137 @@ pub fn worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_selected_note_is_read_and_not_reused_after_external_edits() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(serial());
+        let store = Store(dir.clone());
+        fs::create_dir(&dir)?;
+        for i in 0..16 {
+            fs::write(dir.join(format!("{i}.txt")), b"small\r\n")?;
+        }
+        let Reply::Loaded(notes, None, _) = store.run(Job::Load(Some("9.txt".into())))? else {
+            panic!()
+        };
+        assert_eq!(notes.len(), 16);
+        for note in &notes {
+            if note.title == "9.txt" {
+                assert_eq!(&*note.body, "small\n");
+            } else {
+                assert!(note.deferred && note.body.is_empty() && note.original.is_none());
+            }
+        }
+        let path = dir.join("1.txt");
+        let Reply::Opened(reference) = store.run(Job::Reference(path.clone()))? else {
+            panic!()
+        };
+        assert!(reference.deferred && reference.body.is_empty());
+        fs::write(&path, "edited elsewhere")?;
+        assert_eq!(&*store.open(&path)?.body, "edited elsewhere");
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn byte_level_conflict_even_when_normalized_text_is_identical() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(serial());
+        let store = Store(dir.clone());
+        fs::create_dir(&dir)?;
+        let path = dir.join("windows.txt");
+        let prefix = "A".repeat(65536);
+        fs::write(&path, format!("{prefix}\r\nb\n"))?;
+        let note = store.open(&path)?;
+        store.check(&note)?;
+        let changed = format!("{prefix}\nb\r\n");
+        fs::write(&path, &changed)?;
+        assert_eq!(note.body, store.open(&path)?.body);
+        assert!(store.run(Job::Save(note, "blocked".into())).is_err());
+        assert_eq!(fs::read_to_string(path)?, changed);
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn inactive_clean_documents_unload_even_when_small() -> io::Result<()> {
+        let raw = vec![b'a'; 128];
+        let mut notes = vec![
+            Note::from_disk("first.txt".into(), raw.clone(), true)?,
+            Note::from_disk("second.txt".into(), raw.clone(), true)?,
+            Note::from_disk("third.txt".into(), raw.clone(), true)?,
+            Note::scratch(&[], "txt"),
+        ];
+        notes[2].draft = Some(Box::new(Draft {
+            path: notes[2].path.clone(),
+            original: Some(notes[2].body.clone()),
+            text: "pending".into(),
+            library: false,
+            suggest_title: false,
+            anchor: 0,
+            head: 0,
+        }));
+        trim_library(&mut notes, Some(0));
+        assert_eq!(notes[0].body.as_bytes(), raw);
+        assert!(notes[1].deferred && notes[1].body.is_empty());
+        assert_eq!(notes[2].body.as_bytes(), raw);
+        assert!(!notes[3].deferred);
+        Ok(())
+    }
+
+    #[test]
+    fn preview_is_not_a_save_target_and_search_reads_beyond_it() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(serial());
+        let store = Store(dir.clone());
+        fs::create_dir(&dir)?;
+        let large = dir.join("Notes.md");
+        let text = format!(
+            "Café\n{}🌱{}Final marker",
+            "z".repeat(1017),
+            "y".repeat(20000)
+        );
+        fs::write(&large, &text)?;
+        fs::write(dir.join("Active.txt"), "Hello")?;
+        let Reply::Loaded(notes, None, _) = store.run(Job::Load(Some("Active.txt".into())))? else {
+            panic!()
+        };
+        let i = notes.iter().position(|n| n.path == large).unwrap();
+        assert!(notes[i].deferred && notes[i].body.is_empty());
+        assert!(notes[i].needs_preview.get());
+        assert_eq!(store.summary(large.clone())?, "Café");
+        assert!(
+            store
+                .run(Job::Save(notes[i].clone(), "wrong".into()))
+                .is_err()
+        );
+        assert!(store.run(Job::Trash(notes[i].clone())).is_err());
+        let query = || crate::search::Query::new(&notes, "FINAL MARKER", None);
+        assert_eq!(query().run(&store, || false), [i]);
+        assert!(query().run(&store, || true).is_empty());
+        assert_eq!(fs::read_to_string(&large)?, text);
+        let Reply::Loaded(mut notes, None, _) = store.run(Job::Load(Some("Notes.md".into())))?
+        else {
+            panic!()
+        };
+        let i = notes.iter().position(|n| n.path == large).unwrap();
+        assert!(!notes[i].deferred);
+        assert_eq!(&*notes[i].body, text);
+        trim_library(&mut notes, None);
+        assert!(notes[i].deferred);
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn utf16_preview_may_end_between_surrogates() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(serial());
+        let store = Store(dir.clone());
+        fs::create_dir(&dir)?;
+        let path = dir.join("Unicode.txt");
+        let text = format!("{}🌱{}", "z".repeat(510), "한".repeat(5000));
+        let bytes: Vec<_> = std::iter::once(0xfeff)
+            .chain(text.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        fs::write(&path, bytes)?;
+        assert_eq!(store.summary(path.clone())?, "z".repeat(70));
+        assert_eq!(&*store.open(&path)?.body, text);
+        fs::remove_dir_all(dir)
+    }
     #[test]
     fn filenames() {
         for name in [
@@ -672,7 +973,7 @@ mod tests {
         s.load()?;
         s.run(Job::Create(filename("Plan", "md"), "markdown".into()))?;
         s.run(Job::Create(filename("Plan.txt", "md"), "plain".into()))?;
-        let Reply::Loaded(notes, None, None) = s.load()? else {
+        let Reply::Loaded(notes, None, None) = s.run(Job::Load(Some("Plan.txt".into())))? else {
             panic!()
         };
         assert_eq!(notes.len(), 2);

@@ -149,6 +149,20 @@ impl Notes {
 #[cfg(test)]
 mod tests {
     use super::{Cmd, Settings, assign};
+
+    #[test]
+    fn window_close_uses_the_selected_action_and_its_shortcut() {
+        let mut settings = Settings::default();
+        assert_eq!(Cmd::window_close(&settings), Cmd::Hide);
+        assert_eq!(Cmd::window_close(&settings).key(&settings), "Esc");
+
+        assign(&mut settings, Some(Cmd::Quit), Some("Ctrl+Shift+Q".into())).unwrap();
+        settings.minimize_to_tray_on_close = false;
+        assert_eq!(Cmd::window_close(&settings), Cmd::Quit);
+        assert_eq!(Cmd::window_close(&settings).key(&settings), "Ctrl+Shift+Q");
+        assert_eq!(Cmd::Hide.key(&settings), "Esc");
+    }
+
     #[test]
     fn shortcut_overrides_reset_and_reject_duplicates() {
         let mut settings = Settings::default();

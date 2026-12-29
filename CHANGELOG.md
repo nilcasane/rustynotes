@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.4
+
+- Use grayscale text antialiasing to reduce per-window GPU memory. Share clean document text, lay out long plain-text files in visible blocks and avoid a full diff for small edits on existing lines.
+- Turn off **Preferences → General → Minimize to tray on close** to quit RustyNotes with the main window’s **X** or **Alt+F4**. The default still hides the editor in the tray.
+- Defer loading graphics libraries until the editor opens. Hiding the last window releases graphics resources and normally returns to a lightweight tray process in about three seconds, including during search. Quick toggles reuse the editor.
+- Open large libraries without reading every document. Sidebar previews load on demand, title matches appear first and a cancellable background search checks the content.
+- Turn off **Preferences → Editor → Note previews** for a compact sidebar that shows only titles. Previews are on by default and the sidebar updates immediately.
+- Reduce graphics memory while the editor is open. RustyNotes uses two display buffers, draws layers in order without a depth buffer, starts with smaller glyph textures and loads shaders on demand. These changes apply only to RustyNotes.
+- Load saved documents on selection, keep their cursor positions during switching and release inactive text. Avoid a second full copy of Windows line endings and legacy encodings by verifying a digest of the original bytes before replacing a file. Pending drafts keep their originals.
+- Skip redundant frames during autosave and selection. Release cold memory after the editor loses focus for three seconds.
+- Release unused heap pages and request a one-time working set trim when entering native tray standby. Measure idle memory without opening the editor using `scripts/measure.ps1 -TrayOnly`.
+- Choose English, Brazilian Portuguese or Korean in Preferences. Auto follows the host or Windows language when supported.
+- Include six Windows screenshots in the RustyFiles catalog metadata without adding the gallery to the download.
+
 ## 0.1.3
 
 ### Editor

@@ -1,3 +1,8 @@
+RustyNotes includes a modified GPUI Direct3D 11 renderer from rf-gpui.
+Copyright 2022 - 2025 Zed Industries, Inc.
+Licensed under Apache-2.0. See LICENSE-APACHE.
+Source: https://github.com/gelenmedya/rf-gpui/tree/53f1ec86814bedabd8a926401a0db8a3b95e85cd/crates/gpui_renderer_d3d11
+
 RustyNotes app icon background
 Copyright (c) 2026 denfry
 
